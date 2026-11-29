@@ -126,9 +126,12 @@ def TaskflowChannelOp
     - Write-after-read (WAR) dependencies
     - Write-after-write (WAW) dependencies
 
+    No pass creates this operation yet. convert-affine-to-taskflow connects
+    tasks directly through their dependence-state operands.
+
     Example:
       %0 = taskflow.task "producer_task" (...) { ... } : (...) -> memref<4xi32>
-      %1 = taskflow.channel %0 : memref<4xi32>
+      %1 = taskflow.channel %0 : memref<4xi32> -> memref<4xi32>
       %2 = taskflow.task "consumer_task" (%1, ...) { ... } : (memref<4xi32>, ...) -> ...
   }];
 
