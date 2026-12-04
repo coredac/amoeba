@@ -23,6 +23,7 @@
 
 #include "Backend/Backends.h"
 #include "Conversion/AmoebaConversionPasses.h"
+#include "Orbit/Graph/DataflowGraph.h"
 #include "TaskflowDialect/TaskflowDialect.h"
 #include "TaskflowDialect/TaskflowPasses.h"
 
@@ -58,6 +59,7 @@ int main(int argc, char **argv) {
   mlir::registerAmoebaConversionPasses();
   mlir::registerViewOpGraphPass();
   mlir::taskflow::registerPasses();
+  mlir::taskflow::registerDumpDataflowGraphPass();
   mlir::taskflow::registerTosaToAffineConversionPassPipeline();
   mlir::taskflow::registerLinalgToAffineConversionPassPipeline();
 
