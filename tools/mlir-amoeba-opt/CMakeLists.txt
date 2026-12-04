@@ -6,6 +6,7 @@ set(LIBS
         ${conversion_libs}
         MLIRAmoebaBackends
         MLIRTaskflowTransforms
+        MLIROrbit
         MLIRAmoebaConversion
         MLIRTaskflow
         MLIRTosaDialect

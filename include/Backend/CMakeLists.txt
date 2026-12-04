@@ -1,1 +1,3 @@
-add_subdirectory(Neura)
+if(AMOEBA_ENABLE_NEURA)
+  add_subdirectory(Neura)
+endif()
