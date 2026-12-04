@@ -28,13 +28,17 @@ include(HandleLLVMOptions)
 include_directories(${PROJECT_SOURCE_DIR}/include)
 include_directories(${PROJECT_BINARY_DIR}/include)
 
-# Neura backend headers provided by the submodule.
-include_directories(
-  ${PROJECT_SOURCE_DIR}/thirdparty/neura/include
-  ${PROJECT_BINARY_DIR}/thirdparty/neura/include
-)
+option(AMOEBA_ENABLE_NEURA "Enable Neura backend and submodule" ON)
 
-add_subdirectory(thirdparty)
+# Neura backend headers provided by the submodule.
+if(AMOEBA_ENABLE_NEURA)
+  include_directories(
+    ${PROJECT_SOURCE_DIR}/thirdparty/neura/include
+    ${PROJECT_BINARY_DIR}/thirdparty/neura/include
+  )
+  add_subdirectory(thirdparty)
+endif()
+
 add_subdirectory(include)
 add_subdirectory(lib)
 add_subdirectory(tools)
