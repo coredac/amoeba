@@ -32,29 +32,49 @@ def TaskflowTaskOp
 
   let description = [{
     Represents a computational task that consumes and produces explicit
-    dependence-state SSA values. Tasks are isolated from their surrounding scope
-    and can only communicate through these explicit dependencies.
+    SSA dependencies. Tasks are isolated from their surrounding scope
+    and can only communicate through these explicit operands and results.
 
-    Tasks has two types of inputs/outputs:
-    1. Memory dependence states: memref SSA versions that the task reads or
-       writes. The done_reads and done_writes results still refer to the same
-       underlying memrefs, but represent the states after this task has observed
-       or modified them.
-    2. Value dependencies: SSA values from producer tasks
+    taskflow.task supports two cleanly separated levels of abstraction:
 
-    The `original_read_memrefs` and `original_write_memrefs` operands record
-    the actual original memrefs that this task accesses. These operands keep
-    the memory identity separate from the dependence-state SSA value, enabling
-    dependence analysis and data placement for multi-CGRA mapping.
+    1. Pre-bufferized (tensor-level) Taskflow:
+       Tensor and scalar SSA values flow through value_inputs and
+       value_outputs, preserving producer-consumer dataflow for ML graph
+       analysis, fusion, partitioning, and orchestration before bufferization.
+       Memory-state operands and results (will_reads, will_writes,
+       done_reads, done_writes, original_read_memrefs, and
+       original_write_memrefs) are empty at this level.
 
-    Example:
-      // Memory state inputs: %mem_state, %out_state. Value input: %val.
-      $out_mem, %out_val = taskflow.task "Task_0"
+    2. Post-bufferized (memref-level) Taskflow:
+       Mutable buffers use explicit memory dependence states (will_reads,
+       will_writes, done_reads, done_writes) together with
+       original_read_memrefs and original_write_memrefs to capture
+       RAW/WAR/WAW ordering and buffer identity, while non-memref scalars
+       continue flowing through value_inputs and value_outputs.
+
+    The two semantics are kept strictly separate: value_inputs and
+    value_outputs must never carry memref types, and a task cannot mix
+    tensor value edges with memref memory-state dependencies.
+
+    Pre-bufferized (tensor-level) example:
+      %out = taskflow.task @Task_0
+        value_inputs(%a, %b : tensor<16xf32>, tensor<16xf32>)
+        : (tensor<16xf32>, tensor<16xf32>) -> (tensor<16xf32>) {
+      ^bb0(%in0: tensor<16xf32>, %in1: tensor<16xf32>):
+        %empty = tensor.empty() : tensor<16xf32>
+        %res = linalg.add ins(%in0, %in1 : tensor<16xf32>, tensor<16xf32>)
+                          outs(%empty : tensor<16xf32>) -> tensor<16xf32>
+        taskflow.yield values(%res : tensor<16xf32>)
+      }
+
+    Post-bufferized (memref-level) example:
+      %done_r, %done_w, %out_val = taskflow.task @Task_0
         will_reads(%mem_state : memref<4xi32>)
         will_writes(%out_state : memref<?xi32>)
         value_inputs(%val : i32)
-        [original_read_memrefs(%arg0 : memref<?x8x6xi32>),
-         original_write_memrefs(%arg5 : memref<?xi32>)] {
+        [original_read_memrefs(%arg0 : memref<4xi32>),
+         original_write_memrefs(%arg5 : memref<?xi32>)]
+        : (memref<4xi32>, memref<?xi32>, i32) -> (memref<4xi32>, memref<?xi32>, i32) {
       ^bb0(%a0: memref<4xi32>, %a1: memref<?xi32>, %a2: i32):
         affine.for %i = 0 to 4 {
           %v = affine.load %a0[%i] : memref<4xi32>
@@ -62,7 +82,7 @@ def TaskflowTaskOp
           affine.store %sum, %a1[%i] : memref<?xi32>
         }
         taskflow.yield done_reads(%a0 : memref<4xi32>) done_writes(%a1 : memref<?xi32>) values(%a2 : i32)
-      } : (memref<4xi32>, memref<?xi32>, i32) -> (memref<4xi32>, memref<?xi32>, i32)
+      }
   }];
 
   let arguments = (ins Variadic<AnyMemRef>:$will_reads,
@@ -77,6 +97,33 @@ def TaskflowTaskOp
   let regions = (region SizedRegion<1>:$body);
 
   let hasCustomAssemblyFormat = 1;
+  let hasVerifier = 1;
+
+  let extraClassDeclaration = [{
+    /// Returns true if any value input, value output, or entry block argument
+    /// has a tensor type.
+    bool hasTensorSemantics();
+
+    /// Returns true if the task has any memref memory-state dependencies or
+    /// original memref annotations.
+    bool hasMemRefDependencies();
+
+    /// Returns true if this is a pre-bufferized tensor-level task.
+    bool isTensorLevel() {
+      return hasTensorSemantics() && !hasMemRefDependencies();
+    }
+
+    /// Returns true if this task has no tensor operands, results, or block
+    /// arguments.
+    bool isBufferized() { return !hasTensorSemantics(); }
+
+    /// Returns the entry block argument corresponding to value_inputs[idx].
+    mlir::BlockArgument getValueInputBlockArg(unsigned idx);
+
+    /// Returns the terminator taskflow.yield op of this task body, or null
+    /// if the body is empty or does not terminate with taskflow.yield.
+    TaskflowYieldOp getYieldOp();
+  }];
 }
 
 // Defines the yield operation to terminate a Taskflow task.
@@ -90,18 +137,23 @@ def TaskflowYieldOp
     are sparse: a task only needs to yield a read state when a later writer must
     depend on that read for WAR ordering. The number and types of operands must
     match the result types of the parent taskflow.task operation.
-    
+
+    values(...) carries tensor and scalar SSA results and must not contain
+    memref values (which belong in done_reads(...) or done_writes(...)).
+
     Example:
-      taskflow.task "Task_0" will_reads(%arg0 : memref<4xi32>) value_inputs(%arg1 : i32) {
+      taskflow.task @Task_0 will_reads(%arg0 : memref<4xi32>) value_inputs(%arg1 : i32) : (memref<4xi32>, i32) -> (memref<4xi32>) {
+      ^bb0(%a0: memref<4xi32>, %a1: i32):
         ...
         taskflow.yield done_reads(%a0 : memref<4xi32>)
-      } : (memref<4xi32>, i32) -> memref<4xi32>
+      }
   }];
 
   let arguments = (ins Variadic<AnyMemRef>:$done_reads,
       Variadic<AnyMemRef>:$done_writes, Variadic<AnyType>:$value_results);
 
   let hasCustomAssemblyFormat = 1;
+  let hasVerifier = 1;
 
   let builders = [
       // Default builder for empty yield.

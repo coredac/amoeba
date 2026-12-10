@@ -9,6 +9,25 @@ include "mlir/Pass/PassBase.td"
 // Taskflow conversion passes.
 //=========================================================//
 
+def ConvertLinalgToTaskflow : Pass<"convert-linalg-to-taskflow", "ModuleOp"> {
+  let summary =
+      "Convert top-level tensor-level Linalg operations to Taskflow dialect";
+  let description = [{
+    Wraps top-level tensor-level linalg operations into pre-bufferized
+    taskflow.task operations whose inputs and outputs flow as SSA tensor and
+    scalar values via value_inputs and value_outputs. Destination
+    tensor.empty allocations are sunk into each task body so the task graph
+    exposes only true producer-consumer data dependencies.
+  }];
+
+  let constructor = "mlir::createConvertLinalgToTaskflowPass()";
+  let dependentDialects = ["mlir::taskflow::TaskflowDialect",
+                           "mlir::linalg::LinalgDialect",
+                           "mlir::tensor::TensorDialect",
+                           "mlir::func::FuncDialect",
+                           "mlir::arith::ArithDialect"];
+}
+
 def ConvertAffineToTaskflow : Pass<"convert-affine-to-taskflow", "ModuleOp"> {
   let summary = "Convert top-level affine.for operations to Taskflow dialect";
   let description = [{
