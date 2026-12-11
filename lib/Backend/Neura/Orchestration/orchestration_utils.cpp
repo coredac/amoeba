@@ -256,34 +256,31 @@ public:
       task_nodes.push_back(std::move(node));
     });
 
-    // Phase 2: Creates MemoryNodes using ORIGINAL memrefs (canonical identity).
-    // Uses original_read_memrefs / original_write_memrefs so that aliased
-    // memories (created by streaming-fusion) share the same MemoryNode.
+    // Phase 2: Creates MemoryNodes from the physical memrefs in `ins` / `outs`.
     for (auto &t_node : task_nodes) {
-      // Uses original_read_memrefs for canonical memory identity.
-      for (Value orig_memref : t_node->op.getOriginalReadMemrefs()) {
-        MemoryNode *m_node = getOrCreateMemoryNode(orig_memref);
+      for (Value read_memref : t_node->op.getReadMemRefs()) {
+        MemoryNode *m_node =
+            getOrCreateMemoryNode(resolveRootMemRef(read_memref));
         t_node->read_memrefs.push_back(m_node);
         m_node->readers.push_back(t_node.get());
       }
-      // Uses original_write_memrefs for canonical memory identity.
-      for (Value orig_memref : t_node->op.getOriginalWriteMemrefs()) {
-        MemoryNode *m_node = getOrCreateMemoryNode(orig_memref);
+      for (Value write_memref : t_node->op.getOutputs()) {
+        MemoryNode *m_node =
+            getOrCreateMemoryNode(resolveRootMemRef(write_memref));
         t_node->write_memrefs.push_back(m_node);
         m_node->writers.push_back(t_node.get());
       }
     }
 
-    // Phase 3: Build explicit task dependency edges. Keep scalar/value SSA
-    // dependencies visible through value_inputs, and also scan all operands to
-    // catch taskflow dependency_read_in/dependency_write_in token edges.
-    for (auto &consumer_node : task_nodes) {
-      for (Value value_input : consumer_node->op.getValueInputs()) {
-        addProducerDependency(value_input, consumer_node.get());
-      }
-
-      for (Value operand : consumer_node->op->getOperands()) {
-        addProducerDependency(operand, consumer_node.get());
+    // Phase 3: Builds SSA value and shared-buffer RAW/WAW/WAR dependency edges.
+    for (Block &block : func.getBlocks()) {
+      for (auto [producer_op, consumer_op] :
+           collectBlockTaskDependencies(block)) {
+        auto *producer = op_to_node.lookup(producer_op.getOperation());
+        auto *consumer = op_to_node.lookup(consumer_op.getOperation());
+        if (producer && consumer) {
+          addDependencyEdge(producer, consumer);
+        }
       }
     }
   }

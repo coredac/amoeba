@@ -31,17 +31,11 @@ def ConvertLinalgToTaskflow : Pass<"convert-linalg-to-taskflow", "ModuleOp"> {
 def ConvertAffineToTaskflow : Pass<"convert-affine-to-taskflow", "ModuleOp"> {
   let summary = "Convert top-level affine.for operations to Taskflow dialect";
   let description = [{
-    This pass converts top-level affine.for loops in a function into
-    taskflow.task operations within a taskflow.graph. Each top-level loop
-    becomes a separate task, and data dependencies between tasks are made
-    explicit through taskflow.channel operations.
-
-    The pass:
-    1. Identifies all top-level affine.for operations
-    2. Analyzes data dependencies (RAW, WAR, WAW) between loops
-    3. Creates a taskflow.graph containing the loops
-    4. Converts each loop to a taskflow.task
-    5. Inserts taskflow.channel operations for data dependencies
+    Wraps each top-level affine.for loop nest in a function into an isolated
+    post-bufferized taskflow.task operation. Read physical memref buffers and
+    external scalar values are passed through ins(...), written physical memref
+    buffers are passed through outs(...), and any loop-carried scalar results
+    are returned directly by the task via taskflow.yield.
   }];
 
   let constructor = "mlir::createConvertAffineToTaskflowPass()";
