@@ -259,14 +259,12 @@ public:
     // Phase 2: Creates MemoryNodes from the physical memrefs in `ins` / `outs`.
     for (auto &t_node : task_nodes) {
       for (Value read_memref : t_node->op.getReadMemRefs()) {
-        MemoryNode *m_node =
-            getOrCreateMemoryNode(resolveRootMemRef(read_memref));
+        MemoryNode *m_node = getOrCreateMemoryNode(read_memref);
         t_node->read_memrefs.push_back(m_node);
         m_node->readers.push_back(t_node.get());
       }
       for (Value write_memref : t_node->op.getOutputs()) {
-        MemoryNode *m_node =
-            getOrCreateMemoryNode(resolveRootMemRef(write_memref));
+        MemoryNode *m_node = getOrCreateMemoryNode(write_memref);
         t_node->write_memrefs.push_back(m_node);
         m_node->writers.push_back(t_node.get());
       }

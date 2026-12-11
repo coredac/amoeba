@@ -30,10 +30,6 @@
 
 namespace mlir::taskflow {
 
-/// Strips pass-through channels, casts, and memref views to recover the
-/// underlying storage-owning SSA value.
-Value resolveRootMemRef(Value value);
-
 /// Computes direct producer -> consumer edges across all `taskflow.task` ops
 /// within a block, combining SSA value edges with program-order RAW, WAW, and
 /// sparse WAR shared-buffer dependencies.

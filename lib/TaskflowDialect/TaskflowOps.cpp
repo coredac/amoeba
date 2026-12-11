@@ -1,13 +1,10 @@
 #include "TaskflowDialect/TaskflowOps.h"
 #include "TaskflowDialect/TaskflowDialect.h"
-#include "mlir/Dialect/MemRef/IR/MemRef.h"
 #include "mlir/IR/Builders.h"
 #include "mlir/IR/BuiltinTypes.h"
 #include "mlir/IR/DialectImplementation.h"
 #include "mlir/IR/OpImplementation.h"
-#include "mlir/Interfaces/ViewLikeInterface.h"
 #include "llvm/ADT/DenseMap.h"
-#include "llvm/ADT/DenseSet.h"
 #include "llvm/ADT/SetVector.h"
 
 using namespace mlir;
@@ -287,42 +284,14 @@ LogicalResult TaskflowYieldOp::verify() {
 }
 
 //===----------------------------------------------------------------------===//
-// Shared MemRef Identity & Dependency Helpers
+// Task Dependency Helpers
 //===----------------------------------------------------------------------===//
-
-// Peels off pass-through channels, casts, and subviews to recover the
-// underlying physical storage buffer.
-//
-// Example:
-//   %sub = memref.subview %alloc[0] [8] [1] : memref<16xf32> to ...
-//   %ch  = taskflow.channel %sub : ...
-//   --> returns %alloc so tasks accessing different views of %alloc still
-//       recognize the shared physical buffer.
-Value mlir::taskflow::resolveRootMemRef(Value value) {
-  DenseSet<Value> seen;
-  while (value && seen.insert(value).second) {
-    if (auto channel = value.getDefiningOp<TaskflowChannelOp>()) {
-      value = channel.getSource();
-      continue;
-    }
-    if (auto cast = value.getDefiningOp<memref::CastOp>()) {
-      value = cast.getSource();
-      continue;
-    }
-    if (auto view = value.getDefiningOp<ViewLikeOpInterface>()) {
-      value = view.getViewSource();
-      continue;
-    }
-    break;
-  }
-  return value;
-}
 
 // Extracts direct producer -> consumer edges across tasks within a block by
 // combining SSA value edges (tensor or scalar results) with program-order
 // shared-buffer RAW, WAW, and sparse WAR dependencies.
 //
-// Example (program order on shared buffer %buf):
+// Example (program order on shared physical buffer %buf):
 //   Task_0 outs(%buf)       // writes %buf
 //   Task_1 ins(%buf)        // reads %buf  --> RAW edge: Task_0 -> Task_1
 //   Task_2 ins(%buf)        // reads %buf  --> RAW edge: Task_0 -> Task_2
@@ -347,24 +316,20 @@ mlir::taskflow::collectBlockTaskDependencies(Block &block) {
       continue;
     }
 
-    // 1. Direct SSA value edges (peeling any `taskflow.channel` wrappers).
+    // 1. Direct SSA value edges from upstream task results.
     for (Value operand : task->getOperands()) {
-      Value src = operand;
-      while (auto ch = src.getDefiningOp<TaskflowChannelOp>()) {
-        src = ch.getSource();
-      }
-      if (auto producer = src.getDefiningOp<TaskflowTaskOp>()) {
+      if (auto producer = operand.getDefiningOp<TaskflowTaskOp>()) {
         add_edge(producer, task);
       }
     }
 
-    // 2. Normalize read and write memrefs to their underlying root buffers.
+    // 2. Shared physical buffer accesses (`ins` reads and `outs` writes).
     SetVector<Value> reads, writes;
     for (Value mem : task.getReadMemRefs()) {
-      reads.insert(resolveRootMemRef(mem));
+      reads.insert(mem);
     }
     for (Value mem : task.getOutputs()) {
-      writes.insert(resolveRootMemRef(mem));
+      writes.insert(mem);
     }
 
     // Connect RAW edges from the most recent writer of each read buffer.
