@@ -1,14 +1,9 @@
 #include "TaskflowDialect/TaskflowOps.h"
 #include "TaskflowDialect/TaskflowDialect.h"
-#include "mlir/Dialect/MemRef/IR/MemRef.h"
 #include "mlir/IR/Builders.h"
 #include "mlir/IR/BuiltinTypes.h"
 #include "mlir/IR/DialectImplementation.h"
 #include "mlir/IR/OpImplementation.h"
-#include "mlir/Interfaces/ViewLikeInterface.h"
-#include "llvm/ADT/DenseMap.h"
-#include "llvm/ADT/DenseSet.h"
-#include "llvm/ADT/SetVector.h"
 
 using namespace mlir;
 using namespace mlir::taskflow;
@@ -284,126 +279,4 @@ LogicalResult TaskflowYieldOp::verify() {
     }
   }
   return success();
-}
-
-//===----------------------------------------------------------------------===//
-// Shared MemRef Identity & Dependency Helpers
-//===----------------------------------------------------------------------===//
-
-// Peels off pass-through channels, casts, and subviews to recover the
-// underlying physical storage buffer.
-//
-// Example:
-//   %sub = memref.subview %alloc[0] [8] [1] : memref<16xf32> to ...
-//   %ch  = taskflow.channel %sub : ...
-//   --> returns %alloc so tasks accessing different views of %alloc still
-//       recognize the shared physical buffer.
-Value mlir::taskflow::resolveRootMemRef(Value value) {
-  DenseSet<Value> seen;
-  while (value && seen.insert(value).second) {
-    if (auto channel = value.getDefiningOp<TaskflowChannelOp>()) {
-      value = channel.getSource();
-      continue;
-    }
-    if (auto cast = value.getDefiningOp<memref::CastOp>()) {
-      value = cast.getSource();
-      continue;
-    }
-    if (auto view = value.getDefiningOp<ViewLikeOpInterface>()) {
-      value = view.getViewSource();
-      continue;
-    }
-    break;
-  }
-  return value;
-}
-
-// Extracts direct producer -> consumer edges across tasks within a block by
-// combining SSA value edges (tensor or scalar results) with program-order
-// shared-buffer RAW, WAW, and sparse WAR dependencies.
-//
-// Example (program order on shared buffer %buf):
-//   Task_0 outs(%buf)       // writes %buf
-//   Task_1 ins(%buf)        // reads %buf  --> RAW edge: Task_0 -> Task_1
-//   Task_2 ins(%buf)        // reads %buf  --> RAW edge: Task_0 -> Task_2
-//                           //                 (Task_1 & Task_2 stay parallel)
-//   Task_3 outs(%buf)       // overwrites  --> WAR edges: Task_1 -> Task_3,
-//                           //                            Task_2 -> Task_3
-SmallVector<std::pair<TaskflowTaskOp, TaskflowTaskOp>>
-mlir::taskflow::collectBlockTaskDependencies(Block &block) {
-  SetVector<std::pair<Operation *, Operation *>> unique_edges;
-  DenseMap<Value, TaskflowTaskOp> latest_writer;
-  DenseMap<Value, SmallVector<TaskflowTaskOp>> readers_since_write;
-
-  auto add_edge = [&](TaskflowTaskOp producer, TaskflowTaskOp consumer) {
-    if (producer && consumer && producer != consumer) {
-      unique_edges.insert({producer.getOperation(), consumer.getOperation()});
-    }
-  };
-
-  for (Operation &op : block) {
-    auto task = dyn_cast<TaskflowTaskOp>(&op);
-    if (!task) {
-      continue;
-    }
-
-    // 1. Direct SSA value edges (peeling any `taskflow.channel` wrappers).
-    for (Value operand : task->getOperands()) {
-      Value src = operand;
-      while (auto ch = src.getDefiningOp<TaskflowChannelOp>()) {
-        src = ch.getSource();
-      }
-      if (auto producer = src.getDefiningOp<TaskflowTaskOp>()) {
-        add_edge(producer, task);
-      }
-    }
-
-    // 2. Normalize read and write memrefs to their underlying root buffers.
-    SetVector<Value> reads, writes;
-    for (Value mem : task.getReadMemRefs()) {
-      reads.insert(resolveRootMemRef(mem));
-    }
-    for (Value mem : task.getOutputs()) {
-      writes.insert(resolveRootMemRef(mem));
-    }
-
-    // Connect RAW edges from the most recent writer of each read buffer.
-    for (Value mem : reads) {
-      if (auto writer = latest_writer.lookup(mem)) {
-        add_edge(writer, task);
-      }
-    }
-
-    // Connect WAR edges from all readers since the last write; if no reader
-    // intervened, connect a WAW edge directly from the previous writer.
-    for (Value mem : writes) {
-      auto &readers = readers_since_write[mem];
-      if (!readers.empty()) {
-        for (TaskflowTaskOp reader : readers) {
-          add_edge(reader, task);
-        }
-      } else if (auto writer = latest_writer.lookup(mem)) {
-        add_edge(writer, task);
-      }
-    }
-
-    // Record pure readers for future WAR checks; a write advances the latest
-    // writer and clears prior readers that are now ordered before this write.
-    for (Value mem : reads) {
-      if (!writes.contains(mem)) {
-        readers_since_write[mem].push_back(task);
-      }
-    }
-    for (Value mem : writes) {
-      latest_writer[mem] = task;
-      readers_since_write[mem].clear();
-    }
-  }
-
-  SmallVector<std::pair<TaskflowTaskOp, TaskflowTaskOp>> result;
-  result.reserve(unique_edges.size());
-  for (auto [p, c] : unique_edges) {
-    result.emplace_back(cast<TaskflowTaskOp>(p), cast<TaskflowTaskOp>(c));
-  }
-  return result;
 }
