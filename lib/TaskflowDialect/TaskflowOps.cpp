@@ -18,12 +18,13 @@ using namespace mlir::taskflow;
 //===----------------------------------------------------------------------===//
 
 ParseResult TaskflowTaskOp::parse(OpAsmParser &parser, OperationState &result) {
+  // Parses required task symbol name: @Task_0.
   StringAttr task_name;
   if (parser.parseSymbolName(task_name, "task_name", result.attributes)) {
     return failure();
   }
 
-  // Parses optional ins(%a, %b : type1, type2).
+  // Parses optional ins(%arg0, %scalar : memref<?xi32>, i32).
   SmallVector<OpAsmParser::UnresolvedOperand> in_operands;
   SmallVector<Type> in_types;
   if (succeeded(parser.parseOptionalKeyword("ins"))) {
@@ -33,7 +34,7 @@ ParseResult TaskflowTaskOp::parse(OpAsmParser &parser, OperationState &result) {
     }
   }
 
-  // Parses optional outs(%c : memref<...>).
+  // Parses optional outs(%arg5 : memref<?xi32>).
   SmallVector<OpAsmParser::UnresolvedOperand> out_operands;
   SmallVector<Type> out_types;
   if (succeeded(parser.parseOptionalKeyword("outs"))) {
@@ -43,12 +44,14 @@ ParseResult TaskflowTaskOp::parse(OpAsmParser &parser, OperationState &result) {
     }
   }
 
+  // Validates operand/type count match.
   if (in_operands.size() != in_types.size() ||
       out_operands.size() != out_types.size()) {
     return parser.emitError(parser.getCurrentLocation(),
                             "operand and type count mismatch");
   }
 
+  // Resolves all operands in segment order: ins first, then outs.
   if (parser.resolveOperands(in_operands, in_types, parser.getCurrentLocation(),
                              result.operands) ||
       parser.resolveOperands(out_operands, out_types,
@@ -56,15 +59,18 @@ ParseResult TaskflowTaskOp::parse(OpAsmParser &parser, OperationState &result) {
     return failure();
   }
 
+  // Parses optional attributes.
   if (parser.parseOptionalAttrDict(result.attributes)) {
     return failure();
   }
 
+  // Parses function type: : (...) -> (...).
   FunctionType func_type;
   if (parser.parseColon() || parser.parseType(func_type)) {
     return failure();
   }
 
+  // Validates that function input types match (ins..., outs...).
   SmallVector<Type> expected_input_types;
   expected_input_types.append(in_types.begin(), in_types.end());
   expected_input_types.append(out_types.begin(), out_types.end());
@@ -73,13 +79,17 @@ ParseResult TaskflowTaskOp::parse(OpAsmParser &parser, OperationState &result) {
                             "task function input types do not match operands");
   }
 
+  // Adds result types.
   result.addTypes(func_type.getResults());
 
+  // Parses region (terminator verification is deferred to verify() so malformed
+  // or empty bodies produce a clean diagnostic instead of an assertion).
   Region *body = result.addRegion();
   if (parser.parseRegion(*body, /*args=*/{}, /*argTypes=*/{})) {
     return failure();
   }
 
+  // Adds operand segment sizes for [inputs, outputs].
   result.addAttribute("operandSegmentSizes",
                       parser.getBuilder().getDenseI32ArrayAttr(
                           {static_cast<int32_t>(in_operands.size()),
@@ -88,8 +98,10 @@ ParseResult TaskflowTaskOp::parse(OpAsmParser &parser, OperationState &result) {
 }
 
 void TaskflowTaskOp::print(OpAsmPrinter &printer) {
+  // Prints task name.
   printer << " @" << getTaskName();
 
+  // Prints ins(...).
   if (!getInputs().empty()) {
     printer << " ins(";
     llvm::interleaveComma(getInputs(), printer);
@@ -98,6 +110,7 @@ void TaskflowTaskOp::print(OpAsmPrinter &printer) {
     printer << ")";
   }
 
+  // Prints outs(...).
   if (!getOutputs().empty()) {
     printer << " outs(";
     llvm::interleaveComma(getOutputs(), printer);
@@ -106,19 +119,26 @@ void TaskflowTaskOp::print(OpAsmPrinter &printer) {
     printer << ")";
   }
 
+  // Prints attributes (skip internal operandSegmentSizes and task_name).
   SmallVector<StringRef> elided_attrs = {"operandSegmentSizes", "task_name"};
   printer.printOptionalAttrDict((*this)->getAttrs(), elided_attrs);
 
+  // Prints function type: : (ins..., outs...) -> (results...).
   printer << " : (";
   llvm::interleaveComma(
       llvm::concat<const Type>(getInputs().getTypes(), getOutputs().getTypes()),
       printer);
   printer << ") -> (";
   llvm::interleaveComma(getResults().getTypes(), printer);
-  printer << ") ";
+  printer << ")";
+
+  // Prints region.
+  printer << " ";
   printer.printRegion(getBody(), /*printEntryBlockArgs=*/true);
 }
 
+// Checks whether the task operates at the pre-bufferized tensor level by
+// inspecting outer inputs, results, and entry block arguments.
 bool TaskflowTaskOp::hasTensorSemantics() {
   if (llvm::any_of(getInputs().getTypes(),
                    [](Type t) { return isa<TensorType>(t); }) ||
@@ -135,6 +155,8 @@ bool TaskflowTaskOp::hasTensorSemantics() {
   return false;
 }
 
+// Checks whether the task carries any post-bufferized memref buffer in
+// `ins(...)` or `outs(...)`.
 bool TaskflowTaskOp::hasMemRefOperands() {
   if (!getOutputs().empty()) {
     return true;
@@ -143,6 +165,10 @@ bool TaskflowTaskOp::hasMemRefOperands() {
                       [](Type t) { return isa<BaseMemRefType>(t); });
 }
 
+// Splits `ins(...)` by type: `getReadMemRefs()` extracts read physical buffers
+// while `getNonMemRefInputs()` extracts scalar or tensor values.
+// Example: for `ins(%buf, %scale : memref<4xf32>, f32)`, `getReadMemRefs()`
+// returns `[%buf]` and `getNonMemRefInputs()` returns `[%scale]`.
 SmallVector<Value> TaskflowTaskOp::getReadMemRefs() {
   SmallVector<Value> memrefs;
   for (Value v : getInputs()) {
@@ -153,7 +179,7 @@ SmallVector<Value> TaskflowTaskOp::getReadMemRefs() {
   return memrefs;
 }
 
-SmallVector<Value> TaskflowTaskOp::getValueInputs() {
+SmallVector<Value> TaskflowTaskOp::getNonMemRefInputs() {
   SmallVector<Value> values;
   for (Value v : getInputs()) {
     if (!isa<BaseMemRefType>(v.getType())) {
@@ -163,15 +189,20 @@ SmallVector<Value> TaskflowTaskOp::getValueInputs() {
   return values;
 }
 
+// Entry block arguments always appear in this fixed order:
+//   ^bb0(ins..., outs...)
+// Example: if a task has 2 `ins` operands and 1 `outs` operand, then the first
+// `outs` operand maps to block argument #2 (2 + 0).
 BlockArgument TaskflowTaskOp::getInputBlockArg(unsigned idx) {
   return getBody().front().getArgument(idx);
 }
 
-// Entry block arguments always appear as `^bb0(ins..., outs...)`.
 BlockArgument TaskflowTaskOp::getOutputBlockArg(unsigned idx) {
   return getBody().front().getArgument(getInputs().size() + idx);
 }
 
+// Safely retrieves the `taskflow.yield` terminator without asserting when the
+// task body is empty or lacks a terminator during diagnostics.
 TaskflowYieldOp TaskflowTaskOp::getYieldOp() {
   if (getBody().empty() || !getBody().front().mightHaveTerminator()) {
     return {};
@@ -180,11 +211,15 @@ TaskflowYieldOp TaskflowTaskOp::getYieldOp() {
 }
 
 // Verifies the two-level invariants of `taskflow.task`:
-//   1. Task results only carry tensors or scalars, never memrefs (output
+//   1. Task results only carry tensors or scalars, never memrefs (written
 //      buffers must be passed through `outs(...)`).
-//   2. A single task cannot mix tensor value edges with memref buffer operands.
-//   3. Entry block arguments match `(ins..., outs...)` 1-to-1 in count/type.
-//   4. `taskflow.yield` operands match task results in count and type.
+//   2. A single task cannot mix pre-bufferized tensors with post-bufferized
+//      memref operands.
+//      Example rejected:
+//        %0 = taskflow.task @Bad ins(%t : tensor<4xf32>) outs(%m : memref<4xf32>)
+//   3. Entry block arguments `^bb0(...)` match `(ins..., outs...)` 1-to-1 in
+//      count and type.
+//   4. The `taskflow.yield` terminator matches task results in count and type.
 LogicalResult TaskflowTaskOp::verify() {
   for (Type t : getResults().getTypes()) {
     if (isa<BaseMemRefType>(t)) {
@@ -239,6 +274,8 @@ LogicalResult TaskflowTaskOp::verify() {
 // TaskflowYieldOp
 //===----------------------------------------------------------------------===//
 
+// Output buffers are passed in-place via `outs(...)`, so `taskflow.yield` may
+// only return tensor values (pre-bufferization) or scalar values.
 LogicalResult TaskflowYieldOp::verify() {
   for (Type t : getResults().getTypes()) {
     if (isa<BaseMemRefType>(t)) {
@@ -253,8 +290,14 @@ LogicalResult TaskflowYieldOp::verify() {
 // Shared MemRef Identity & Dependency Helpers
 //===----------------------------------------------------------------------===//
 
-// Peels off pass-through channels, casts, and views to find the underlying
-// physical storage buffer.
+// Peels off pass-through channels, casts, and subviews to recover the
+// underlying physical storage buffer.
+//
+// Example:
+//   %sub = memref.subview %alloc[0] [8] [1] : memref<16xf32> to ...
+//   %ch  = taskflow.channel %sub : ...
+//   --> returns %alloc so tasks accessing different views of %alloc still
+//       recognize the shared physical buffer.
 Value mlir::taskflow::resolveRootMemRef(Value value) {
   DenseSet<Value> seen;
   while (value && seen.insert(value).second) {
@@ -275,9 +318,17 @@ Value mlir::taskflow::resolveRootMemRef(Value value) {
   return value;
 }
 
-// Extracts direct producer -> consumer edges across tasks within a block from
-// both SSA value edges (tensor/scalar results) and program-order shared-buffer
-// RAW, WAW, and sparse WAR dependencies.
+// Extracts direct producer -> consumer edges across tasks within a block by
+// combining SSA value edges (tensor or scalar results) with program-order
+// shared-buffer RAW, WAW, and sparse WAR dependencies.
+//
+// Example (program order on shared buffer %buf):
+//   Task_0 outs(%buf)       // writes %buf
+//   Task_1 ins(%buf)        // reads %buf  --> RAW edge: Task_0 -> Task_1
+//   Task_2 ins(%buf)        // reads %buf  --> RAW edge: Task_0 -> Task_2
+//                           //                 (Task_1 & Task_2 stay parallel)
+//   Task_3 outs(%buf)       // overwrites  --> WAR edges: Task_1 -> Task_3,
+//                           //                            Task_2 -> Task_3
 SmallVector<std::pair<TaskflowTaskOp, TaskflowTaskOp>>
 mlir::taskflow::collectBlockTaskDependencies(Block &block) {
   SetVector<std::pair<Operation *, Operation *>> unique_edges;
@@ -296,7 +347,7 @@ mlir::taskflow::collectBlockTaskDependencies(Block &block) {
       continue;
     }
 
-    // 1. SSA value dependencies (skipping `taskflow.channel` wrappers).
+    // 1. Direct SSA value edges (peeling any `taskflow.channel` wrappers).
     for (Value operand : task->getOperands()) {
       Value src = operand;
       while (auto ch = src.getDefiningOp<TaskflowChannelOp>()) {
@@ -307,7 +358,7 @@ mlir::taskflow::collectBlockTaskDependencies(Block &block) {
       }
     }
 
-    // 2. Shared-memref RAW, WAR, and WAW ordering in program order.
+    // 2. Normalize read and write memrefs to their underlying root buffers.
     SetVector<Value> reads, writes;
     for (Value mem : task.getReadMemRefs()) {
       reads.insert(resolveRootMemRef(mem));
@@ -316,11 +367,15 @@ mlir::taskflow::collectBlockTaskDependencies(Block &block) {
       writes.insert(resolveRootMemRef(mem));
     }
 
+    // Connect RAW edges from the most recent writer of each read buffer.
     for (Value mem : reads) {
       if (auto writer = latest_writer.lookup(mem)) {
         add_edge(writer, task);
       }
     }
+
+    // Connect WAR edges from all readers since the last write; if no reader
+    // intervened, connect a WAW edge directly from the previous writer.
     for (Value mem : writes) {
       auto &readers = readers_since_write[mem];
       if (!readers.empty()) {
@@ -332,6 +387,8 @@ mlir::taskflow::collectBlockTaskDependencies(Block &block) {
       }
     }
 
+    // Record pure readers for future WAR checks; a write advances the latest
+    // writer and clears prior readers that are now ordered before this write.
     for (Value mem : reads) {
       if (!writes.contains(mem)) {
         readers_since_write[mem].push_back(task);

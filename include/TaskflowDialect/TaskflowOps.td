@@ -136,8 +136,8 @@ def TaskflowTaskOp
     /// Returns the memref operands in ins(...).
     llvm::SmallVector<mlir::Value> getReadMemRefs();
 
-    /// Returns the non-memref operands in ins(...).
-    llvm::SmallVector<mlir::Value> getValueInputs();
+    /// Returns the non-memref operands (tensors or scalars) in ins(...).
+    llvm::SmallVector<mlir::Value> getNonMemRefInputs();
 
     /// Returns the entry block argument corresponding to inputs[idx].
     mlir::BlockArgument getInputBlockArg(unsigned idx);
@@ -151,6 +151,9 @@ def TaskflowTaskOp
 
     /// Temporary compatibility accessors until downstream passes migrate to
     /// ins/outs in follow-up PRs.
+    llvm::SmallVector<mlir::Value> getValueInputs() {
+      return getNonMemRefInputs();
+    }
     mlir::OperandRange getWillReads() { return getInputs(); }
     mlir::OperandRange getWillWrites() { return getOutputs(); }
     mlir::OperandRange getOriginalReadMemrefs() { return getInputs(); }
