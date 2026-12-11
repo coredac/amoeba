@@ -9,8 +9,10 @@ add_mlir_dialect_library(MLIRTaskflow
 
         LINK_LIBS PUBLIC
         MLIRIR
+        MLIRMemRefDialect
         MLIRSupport
         MLIRInferTypeOpInterface
+        MLIRViewLikeInterface
 )
 
 add_subdirectory(Transforms)

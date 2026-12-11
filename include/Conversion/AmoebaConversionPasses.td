@@ -14,8 +14,8 @@ def ConvertLinalgToTaskflow : Pass<"convert-linalg-to-taskflow", "ModuleOp"> {
       "Convert top-level tensor-level Linalg operations to Taskflow dialect";
   let description = [{
     Wraps top-level tensor-level linalg operations into pre-bufferized
-    taskflow.task operations whose inputs and outputs flow as SSA tensor and
-    scalar values via value_inputs and value_outputs. Destination
+    taskflow.task operations whose inputs flow through ins(...) and whose
+    outputs are returned as SSA tensor and scalar results. Destination
     tensor.empty allocations are sunk into each task body so the task graph
     exposes only true producer-consumer data dependencies.
   }];

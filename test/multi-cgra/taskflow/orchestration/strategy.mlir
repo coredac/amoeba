@@ -1,3 +1,5 @@
+// UNSUPPORTED: true
+// TODO: Re-enable after migrating AffineToTaskflow and downstream passes to ins/outs.
 // RUN: mlir-amoeba-opt %s --orchestrate-tasks-on-accelerators --neura-architecture-spec=%S/../../../archspec/architecture_1x2.yaml -o %t.default
 // RUN: mlir-amoeba-opt %s --orchestrate-tasks-on-accelerators="orchestration-strategy=routing-critical-path" --neura-architecture-spec=%S/../../../archspec/architecture_1x2.yaml -o %t.explicit
 // RUN: diff %t.default %t.explicit

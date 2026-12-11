@@ -12,12 +12,12 @@
 //
 //   After:
 //     %0 = taskflow.task @Task_0
-//            value_inputs(%arg0, %arg1 : tensor<16xf32>, tensor<16xf32>)
+//            ins(%arg0, %arg1 : tensor<16xf32>, tensor<16xf32>)
 //            : (tensor<16xf32>, tensor<16xf32>) -> (tensor<16xf32>) {
 //     ^bb0(%a: tensor<16xf32>, %b: tensor<16xf32>):
 //       %e = tensor.empty() : tensor<16xf32>
 //       %r = linalg.add ins(%a, %b) outs(%e) -> tensor<16xf32>
-//       taskflow.yield values(%r : tensor<16xf32>)
+//       taskflow.yield %r : tensor<16xf32>
 //     }
 //===----------------------------------------------------------------------===//
 
@@ -77,7 +77,7 @@ static void collectExternalValues(Operation *root_op,
 // Output shape placeholders (`tensor.empty` in `outs(...)`) carry no real input
 // data, so they are copied inside the task body rather than exposed as task
 // inputs; only real data inputs (followed by any dynamic size scalars) enter
-// `value_inputs`:
+// `ins(...)`:
 //
 //   %d0 = tensor.dim %arg0, %c0
 //   %e  = tensor.empty(%d0)                      // copied inside task
@@ -115,13 +115,9 @@ convertLinalgOpToTask(OpBuilder &builder, linalg::LinalgOp linalg_op,
   }
 
   auto task_op = builder.create<TaskflowTaskOp>(
-      loc, /*done_reads=*/TypeRange{}, /*done_writes=*/TypeRange{},
-      /*value_outputs=*/op->getResultTypes(), /*will_reads=*/ValueRange{},
-      /*will_writes=*/ValueRange{},
-      /*value_inputs=*/external_values.getArrayRef(),
-      builder.getStringAttr("Task_" + std::to_string(task_id)),
-      /*original_read_memrefs=*/ValueRange{},
-      /*original_write_memrefs=*/ValueRange{});
+      loc, /*results=*/op->getResultTypes(),
+      /*inputs=*/external_values.getArrayRef(), /*outputs=*/ValueRange{},
+      builder.getStringAttr("Task_" + std::to_string(task_id)));
 
   Block *body = new Block();
   task_op.getBody().push_back(body);
@@ -137,9 +133,7 @@ convertLinalgOpToTask(OpBuilder &builder, linalg::LinalgOp linalg_op,
     task_builder.clone(*sunk, mapping);
   }
   Operation *cloned = task_builder.clone(*op, mapping);
-  task_builder.create<TaskflowYieldOp>(loc, /*done_reads=*/ValueRange{},
-                                       /*done_writes=*/ValueRange{},
-                                       /*value_results=*/cloned->getResults());
+  task_builder.create<TaskflowYieldOp>(loc, cloned->getResults());
   return task_op;
 }
 
@@ -173,7 +167,7 @@ static void convertFuncLinalgToTaskflow(func::FuncOp func_op) {
       }
 
       ++task_id;
-      op->replaceAllUsesWith(task_op->getValueOutputs());
+      op->replaceAllUsesWith(task_op->getResults());
       to_erase.push_back(op);
     }
 
