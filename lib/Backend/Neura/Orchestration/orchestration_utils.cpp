@@ -270,7 +270,7 @@ public:
       }
     }
 
-    // Phase 3: Builds SSA value and shared-buffer RAW/WAW/WAR dependency edges.
+    // Phase 3: Builds SSA value and `outs` -> `ins` RAW dependency edges.
     for (Block &block : func.getBlocks()) {
       for (auto [producer_op, consumer_op] :
            collectBlockTaskDependencies(block)) {

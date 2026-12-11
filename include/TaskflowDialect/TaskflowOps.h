@@ -31,8 +31,8 @@
 namespace mlir::taskflow {
 
 /// Computes direct producer -> consumer edges across all `taskflow.task` ops
-/// within a block, combining SSA value edges with program-order RAW, WAW, and
-/// sparse WAR shared-buffer dependencies.
+/// within a block, combining direct SSA value edges with `outs(%buf)` ->
+/// `ins(%buf)` RAW buffer dependencies.
 SmallVector<std::pair<TaskflowTaskOp, TaskflowTaskOp>>
 collectBlockTaskDependencies(Block &block);
 

@@ -287,22 +287,25 @@ LogicalResult TaskflowYieldOp::verify() {
 // Task Dependency Helpers
 //===----------------------------------------------------------------------===//
 
-// Extracts direct producer -> consumer edges across tasks within a block by
-// combining SSA value edges (tensor or scalar results) with program-order
-// shared-buffer RAW, WAW, and sparse WAR dependencies.
+// Extracts producer -> consumer dependency edges across tasks within a block.
 //
-// Example (program order on shared physical buffer %buf):
-//   Task_0 outs(%buf)       // writes %buf
-//   Task_1 ins(%buf)        // reads %buf  --> RAW edge: Task_0 -> Task_1
-//   Task_2 ins(%buf)        // reads %buf  --> RAW edge: Task_0 -> Task_2
-//                           //                 (Task_1 & Task_2 stay parallel)
-//   Task_3 outs(%buf)       // overwrites  --> WAR edges: Task_1 -> Task_3,
-//                           //                            Task_2 -> Task_3
+// In post-bufferized IR, a task writes into physical `outs(...)` buffers
+// directly without returning memref SSA values, so `%buf.getDefiningOp()`
+// points to `memref.alloc()` (or a block argument) rather than the producer
+// task. This helper recovers producer -> consumer edges from:
+//   1. Direct SSA value edges (tensor or scalar task results).
+//   2. RAW buffer edges (`outs(%buf)` of a producer -> `ins(%buf)` of a
+//      downstream consumer).
+//
+// Example:
+//   %buf = memref.alloc() : memref<16xf32>
+//   taskflow.task @Task_0 ins(%a)   outs(%buf)  // produces %buf
+//   taskflow.task @Task_1 ins(%buf) outs(%out1) // RAW edge: Task_0 -> Task_1
+//   taskflow.task @Task_2 ins(%buf) outs(%out2) // RAW edge: Task_0 -> Task_2
 SmallVector<std::pair<TaskflowTaskOp, TaskflowTaskOp>>
 mlir::taskflow::collectBlockTaskDependencies(Block &block) {
   SetVector<std::pair<Operation *, Operation *>> unique_edges;
   DenseMap<Value, TaskflowTaskOp> latest_writer;
-  DenseMap<Value, SmallVector<TaskflowTaskOp>> readers_since_write;
 
   auto add_edge = [&](TaskflowTaskOp producer, TaskflowTaskOp consumer) {
     if (producer && consumer && producer != consumer) {
@@ -323,45 +326,16 @@ mlir::taskflow::collectBlockTaskDependencies(Block &block) {
       }
     }
 
-    // 2. Shared physical buffer accesses (`ins` reads and `outs` writes).
-    SetVector<Value> reads, writes;
+    // 2. RAW memory edges from the task that wrote each `ins(...)` buffer.
     for (Value mem : task.getReadMemRefs()) {
-      reads.insert(mem);
-    }
-    for (Value mem : task.getOutputs()) {
-      writes.insert(mem);
-    }
-
-    // Connect RAW edges from the most recent writer of each read buffer.
-    for (Value mem : reads) {
       if (auto writer = latest_writer.lookup(mem)) {
         add_edge(writer, task);
       }
     }
 
-    // Connect WAR edges from all readers since the last write; if no reader
-    // intervened, connect a WAW edge directly from the previous writer.
-    for (Value mem : writes) {
-      auto &readers = readers_since_write[mem];
-      if (!readers.empty()) {
-        for (TaskflowTaskOp reader : readers) {
-          add_edge(reader, task);
-        }
-      } else if (auto writer = latest_writer.lookup(mem)) {
-        add_edge(writer, task);
-      }
-    }
-
-    // Record pure readers for future WAR checks; a write advances the latest
-    // writer and clears prior readers that are now ordered before this write.
-    for (Value mem : reads) {
-      if (!writes.contains(mem)) {
-        readers_since_write[mem].push_back(task);
-      }
-    }
-    for (Value mem : writes) {
+    // Record this task as the producer of its `outs(...)` buffers.
+    for (Value mem : task.getOutputs()) {
       latest_writer[mem] = task;
-      readers_since_write[mem].clear();
     }
   }
 
