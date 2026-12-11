@@ -1,9 +1,9 @@
 #include "TaskflowDialect/TaskflowOps.h"
 #include "TaskflowDialect/TaskflowDialect.h"
 #include "mlir/IR/Builders.h"
+#include "mlir/IR/BuiltinTypes.h"
 #include "mlir/IR/DialectImplementation.h"
 #include "mlir/IR/OpImplementation.h"
-#include <cstddef>
 
 using namespace mlir;
 using namespace mlir::taskflow;
@@ -13,157 +13,82 @@ using namespace mlir::taskflow;
 //===----------------------------------------------------------------------===//
 
 ParseResult TaskflowTaskOp::parse(OpAsmParser &parser, OperationState &result) {
-  // Parses optional task name: @Task_0.
+  // Parses required task symbol name: @Task_0.
   StringAttr task_name;
-  if (succeeded(parser.parseOptionalSymbolName(task_name))) {
-    result.addAttribute("task_name", task_name);
+  if (parser.parseSymbolName(task_name, "task_name", result.attributes)) {
+    return failure();
   }
 
-  // Parses will_reads(%arg0, %arg1 : memref<?xi32>, memref<?xi32>).
-  SmallVector<OpAsmParser::UnresolvedOperand> read_operands;
-  SmallVector<Type> read_types;
-  if (succeeded(parser.parseOptionalKeyword("will_reads"))) {
-    if (parser.parseLParen() || parser.parseOperandList(read_operands) ||
-        parser.parseColonTypeList(read_types) || parser.parseRParen())
+  // Parses optional ins(%arg0, %scalar : memref<?xi32>, i32).
+  SmallVector<OpAsmParser::UnresolvedOperand> in_operands;
+  SmallVector<Type> in_types;
+  if (succeeded(parser.parseOptionalKeyword("ins"))) {
+    if (parser.parseLParen() || parser.parseOperandList(in_operands) ||
+        parser.parseColonTypeList(in_types) || parser.parseRParen()) {
       return failure();
-  }
-
-  // Parses will_writes(%arg5 : memref<?xi32>).
-  SmallVector<OpAsmParser::UnresolvedOperand> write_operands;
-  SmallVector<Type> write_types;
-  if (succeeded(parser.parseOptionalKeyword("will_writes"))) {
-    if (parser.parseLParen() || parser.parseOperandList(write_operands) ||
-        parser.parseColonTypeList(write_types) || parser.parseRParen())
-      return failure();
-  }
-
-  // Parses value_inputs: value_inputs(%scalar : i32).
-  SmallVector<OpAsmParser::UnresolvedOperand> value_operands;
-  SmallVector<Type> value_types;
-  if (succeeded(parser.parseOptionalKeyword("value_inputs"))) {
-    if (parser.parseLParen() || parser.parseOperandList(value_operands) ||
-        parser.parseColonTypeList(value_types) || parser.parseRParen())
-      return failure();
-  }
-
-  // Parses original memrefs with explicit types:
-  // [original_read_memrefs(%arg0, %arg1 : type1, type2),
-  // original_write_memrefs(%arg5 : type3)].
-  SmallVector<OpAsmParser::UnresolvedOperand> original_read_operands;
-  SmallVector<Type> original_read_types;
-  SmallVector<OpAsmParser::UnresolvedOperand> original_write_operands;
-  SmallVector<Type> original_write_types;
-
-  if (succeeded(parser.parseOptionalLSquare())) {
-    // original_read_memrefs with types.
-    if (succeeded(parser.parseOptionalKeyword("original_read_memrefs"))) {
-      if (parser.parseLParen() ||
-          parser.parseOperandList(original_read_operands) ||
-          parser.parseColonTypeList(original_read_types) ||
-          parser.parseRParen())
-        return failure();
     }
+  }
 
-    // optional comma.
-    (void)parser.parseOptionalComma();
-
-    // original_write_memrefs with types.
-    if (succeeded(parser.parseOptionalKeyword("original_write_memrefs"))) {
-      if (parser.parseLParen() ||
-          parser.parseOperandList(original_write_operands) ||
-          parser.parseColonTypeList(original_write_types) ||
-          parser.parseRParen())
-        return failure();
-    }
-
-    if (parser.parseRSquare())
+  // Parses optional outs(%arg5 : memref<?xi32>).
+  SmallVector<OpAsmParser::UnresolvedOperand> out_operands;
+  SmallVector<Type> out_types;
+  if (succeeded(parser.parseOptionalKeyword("outs"))) {
+    if (parser.parseLParen() || parser.parseOperandList(out_operands) ||
+        parser.parseColonTypeList(out_types) || parser.parseRParen()) {
       return failure();
+    }
   }
 
   // Validates operand/type count match.
-  if (read_operands.size() != read_types.size() ||
-      write_operands.size() != write_types.size() ||
-      value_operands.size() != value_types.size() ||
-      original_read_operands.size() != original_read_types.size() ||
-      original_write_operands.size() != original_write_types.size()) {
+  if (in_operands.size() != in_types.size() ||
+      out_operands.size() != out_types.size()) {
     return parser.emitError(parser.getCurrentLocation(),
                             "operand and type count mismatch");
   }
 
-  // Resolves all operands.
-  if (parser.resolveOperands(read_operands, read_types,
-                             parser.getCurrentLocation(), result.operands) ||
-      parser.resolveOperands(write_operands, write_types,
-                             parser.getCurrentLocation(), result.operands) ||
-      parser.resolveOperands(value_operands, value_types,
-                             parser.getCurrentLocation(), result.operands) ||
-      parser.resolveOperands(original_read_operands, original_read_types,
-                             parser.getCurrentLocation(), result.operands) ||
-      parser.resolveOperands(original_write_operands, original_write_types,
-                             parser.getCurrentLocation(), result.operands))
+  // Resolves all operands in segment order: ins first, then outs.
+  if (parser.resolveOperands(in_operands, in_types, parser.getCurrentLocation(),
+                             result.operands) ||
+      parser.resolveOperands(out_operands, out_types,
+                             parser.getCurrentLocation(), result.operands)) {
     return failure();
+  }
 
   // Parses optional attributes.
-  if (parser.parseOptionalAttrDict(result.attributes))
+  if (parser.parseOptionalAttrDict(result.attributes)) {
     return failure();
+  }
 
   // Parses function type: : (...) -> (...).
   FunctionType func_type;
-  if (parser.parseColon() || parser.parseType(func_type))
+  if (parser.parseColon() || parser.parseType(func_type)) {
     return failure();
+  }
+
+  // Validates that function input types match (ins..., outs...).
+  SmallVector<Type> expected_input_types;
+  expected_input_types.append(in_types.begin(), in_types.end());
+  expected_input_types.append(out_types.begin(), out_types.end());
+  if (func_type.getInputs() != ArrayRef<Type>(expected_input_types)) {
+    return parser.emitError(parser.getCurrentLocation(),
+                            "task function input types do not match operands");
+  }
 
   // Adds result types.
   result.addTypes(func_type.getResults());
 
-  // Parses region.
+  // Parses region (terminator verification is deferred to verify() so malformed
+  // or empty bodies produce a clean diagnostic instead of an assertion).
   Region *body = result.addRegion();
   if (parser.parseRegion(*body, /*args=*/{}, /*argTypes=*/{})) {
     return failure();
   }
 
-  // Adds operand segment sizes.
-  result.addAttribute(
-      "operandSegmentSizes",
-      parser.getBuilder().getDenseI32ArrayAttr(
-          {static_cast<int32_t>(read_operands.size()),
-           static_cast<int32_t>(write_operands.size()),
-           static_cast<int32_t>(value_operands.size()),
-           static_cast<int32_t>(original_read_operands.size()),
-           static_cast<int32_t>(original_write_operands.size())}));
-
-  // Adds result segment sizes. Read/write outputs are inferred from the
-  // terminator, because multiple will_writes states may map to a single
-  // done_writes state.
-  size_t num_read_outputs = 0;
-  size_t num_write_outputs = 0;
-  if (!body->empty()) {
-    if (auto yield_op =
-            dyn_cast<TaskflowYieldOp>(body->front().getTerminator())) {
-      num_read_outputs = yield_op.getDoneReads().size();
-      num_write_outputs = yield_op.getDoneWrites().size();
-    }
-  }
-
-  size_t num_value_outputs = 0;
-  size_t total_memref_results = 0;
-  for (Type t : func_type.getResults()) {
-    if (isa<MemRefType>(t)) {
-      total_memref_results++;
-    } else {
-      num_value_outputs++;
-    }
-  }
-  if (total_memref_results != num_read_outputs + num_write_outputs) {
-    return parser.emitError(parser.getCurrentLocation(),
-                            "taskflow.yield memref result count does not "
-                            "match task function result type");
-  }
-  result.addAttribute("resultSegmentSizes",
+  // Adds operand segment sizes for [inputs, outputs].
+  result.addAttribute("operandSegmentSizes",
                       parser.getBuilder().getDenseI32ArrayAttr(
-                          {static_cast<int32_t>(num_read_outputs),
-                           static_cast<int32_t>(num_write_outputs),
-                           static_cast<int32_t>(num_value_outputs)}));
-
+                          {static_cast<int32_t>(in_operands.size()),
+                           static_cast<int32_t>(out_operands.size())}));
   return success();
 }
 
@@ -171,78 +96,35 @@ void TaskflowTaskOp::print(OpAsmPrinter &printer) {
   // Prints task name.
   printer << " @" << getTaskName();
 
-  // Prints will_reads.
-  if (!getWillReads().empty()) {
-    printer << " will_reads(";
-    llvm::interleaveComma(getWillReads(), printer);
+  // Prints ins(...).
+  if (!getInputs().empty()) {
+    printer << " ins(";
+    llvm::interleaveComma(getInputs(), printer);
     printer << " : ";
-    llvm::interleaveComma(getWillReads().getTypes(), printer);
+    llvm::interleaveComma(getInputs().getTypes(), printer);
     printer << ")";
   }
 
-  // Prints will_writes.
-  if (!getWillWrites().empty()) {
-    printer << " will_writes(";
-    llvm::interleaveComma(getWillWrites(), printer);
+  // Prints outs(...).
+  if (!getOutputs().empty()) {
+    printer << " outs(";
+    llvm::interleaveComma(getOutputs(), printer);
     printer << " : ";
-    llvm::interleaveComma(getWillWrites().getTypes(), printer);
+    llvm::interleaveComma(getOutputs().getTypes(), printer);
     printer << ")";
   }
 
-  // Prints value_inputs.
-  if (!getValueInputs().empty()) {
-    printer << " value_inputs(";
-    llvm::interleaveComma(getValueInputs(), printer);
-    printer << " : ";
-    llvm::interleaveComma(getValueInputs().getTypes(), printer);
-    printer << ")";
-  }
+  // Prints attributes (skip internal operandSegmentSizes and task_name).
+  SmallVector<StringRef> elided_attrs = {"operandSegmentSizes", "task_name"};
+  printer.printOptionalAttrDict((*this)->getAttrs(), elided_attrs);
 
-  // Prints original memrefs with types.
-  if (!getOriginalReadMemrefs().empty() || !getOriginalWriteMemrefs().empty()) {
-    printer << " [";
-
-    if (!getOriginalReadMemrefs().empty()) {
-      printer << "original_read_memrefs(";
-      llvm::interleaveComma(getOriginalReadMemrefs(), printer);
-      printer << " : ";
-      llvm::interleaveComma(getOriginalReadMemrefs().getTypes(), printer);
-      printer << ")";
-    }
-
-    if (!getOriginalReadMemrefs().empty() && !getOriginalWriteMemrefs().empty())
-      printer << ", ";
-
-    if (!getOriginalWriteMemrefs().empty()) {
-      printer << "original_write_memrefs(";
-      llvm::interleaveComma(getOriginalWriteMemrefs(), printer);
-      printer << " : ";
-      llvm::interleaveComma(getOriginalWriteMemrefs().getTypes(), printer);
-      printer << ")";
-    }
-
-    printer << "]";
-  }
-
-  // Prints attributes (skip operandSegmentSizes, resultSegmentSizes,
-  // task_name).
-  SmallVector<StringRef> elidedAttrs = {"operandSegmentSizes",
-                                        "resultSegmentSizes", "task_name"};
-  printer.printOptionalAttrDict((*this)->getAttrs(), elidedAttrs);
-
-  // Prints function type.
+  // Prints function type: : (ins..., outs...) -> (results...).
   printer << " : (";
   llvm::interleaveComma(
-      llvm::concat<const Type>(getWillReads().getTypes(),
-                               getWillWrites().getTypes(),
-                               getValueInputs().getTypes()),
+      llvm::concat<const Type>(getInputs().getTypes(), getOutputs().getTypes()),
       printer);
   printer << ") -> (";
-  llvm::interleaveComma(
-      llvm::concat<const Type>(getDoneReads().getTypes(),
-                               getDoneWrites().getTypes(),
-                               getValueOutputs().getTypes()),
-      printer);
+  llvm::interleaveComma(getResults().getTypes(), printer);
   printer << ")";
 
   // Prints region.
@@ -250,79 +132,151 @@ void TaskflowTaskOp::print(OpAsmPrinter &printer) {
   printer.printRegion(getBody(), /*printEntryBlockArgs=*/true);
 }
 
-//===----------------------------------------------------------------------===//
-// TaskflowYieldOp
-//===----------------------------------------------------------------------===//
+// Checks whether the task operates at the pre-bufferized tensor level by
+// inspecting outer inputs, results, and entry block arguments.
+bool TaskflowTaskOp::hasTensorSemantics() {
+  if (llvm::any_of(getInputs().getTypes(),
+                   [](Type t) { return isa<TensorType>(t); }) ||
+      llvm::any_of(getResults().getTypes(),
+                   [](Type t) { return isa<TensorType>(t); })) {
+    return true;
+  }
+  if (!getBody().empty()) {
+    if (llvm::any_of(getBody().front().getArgumentTypes(),
+                     [](Type t) { return isa<TensorType>(t); })) {
+      return true;
+    }
+  }
+  return false;
+}
 
-ParseResult TaskflowYieldOp::parse(OpAsmParser &parser,
-                                   OperationState &result) {
-  SmallVector<OpAsmParser::UnresolvedOperand> read_operands;
-  SmallVector<Type> read_types;
-  SmallVector<OpAsmParser::UnresolvedOperand> write_operands;
-  SmallVector<Type> write_types;
-  SmallVector<OpAsmParser::UnresolvedOperand> value_operands;
-  SmallVector<Type> value_types;
+// Checks whether the task carries any post-bufferized memref buffer in
+// `ins(...)` or `outs(...)`.
+bool TaskflowTaskOp::hasMemRefOperands() {
+  if (!getOutputs().empty()) {
+    return true;
+  }
+  return llvm::any_of(getInputs().getTypes(),
+                      [](Type t) { return isa<BaseMemRefType>(t); });
+}
 
-  // Parses done_reads (WAR dependency passthrough).
-  if (succeeded(parser.parseOptionalKeyword("done_reads"))) {
-    if (parser.parseLParen() || parser.parseOperandList(read_operands) ||
-        parser.parseColonTypeList(read_types) || parser.parseRParen())
-      return failure();
+// Splits `ins(...)` by type: `getReadMemRefs()` extracts read physical buffers
+// while `getNonMemRefInputs()` extracts scalar or tensor values.
+// Example: for `ins(%buf, %scale : memref<4xf32>, f32)`, `getReadMemRefs()`
+// returns `[%buf]` and `getNonMemRefInputs()` returns `[%scale]`.
+SmallVector<Value> TaskflowTaskOp::getReadMemRefs() {
+  SmallVector<Value> memrefs;
+  for (Value v : getInputs()) {
+    if (isa<BaseMemRefType>(v.getType())) {
+      memrefs.push_back(v);
+    }
+  }
+  return memrefs;
+}
+
+SmallVector<Value> TaskflowTaskOp::getNonMemRefInputs() {
+  SmallVector<Value> values;
+  for (Value v : getInputs()) {
+    if (!isa<BaseMemRefType>(v.getType())) {
+      values.push_back(v);
+    }
+  }
+  return values;
+}
+
+// Entry block arguments always appear in this fixed order:
+//   ^bb0(ins..., outs...)
+// Example: if a task has 2 `ins` operands and 1 `outs` operand, then the first
+// `outs` operand maps to block argument #2 (2 + 0).
+BlockArgument TaskflowTaskOp::getInputBlockArg(unsigned idx) {
+  return getBody().front().getArgument(idx);
+}
+
+BlockArgument TaskflowTaskOp::getOutputBlockArg(unsigned idx) {
+  return getBody().front().getArgument(getInputs().size() + idx);
+}
+
+// Safely retrieves the `taskflow.yield` terminator without asserting when the
+// task body is empty or lacks a terminator during diagnostics.
+TaskflowYieldOp TaskflowTaskOp::getYieldOp() {
+  if (getBody().empty() || !getBody().front().mightHaveTerminator()) {
+    return {};
+  }
+  return dyn_cast<TaskflowYieldOp>(getBody().front().getTerminator());
+}
+
+// Verifies the two-level invariants of `taskflow.task`:
+//   1. Task results only carry tensors or scalars, never memrefs (written
+//      buffers must be passed through `outs(...)`).
+//   2. A single task cannot mix pre-bufferized tensors with post-bufferized
+//      memref operands.
+//      Example rejected:
+//        %0 = taskflow.task @Bad ins(%t : tensor<4xf32>) outs(%m : memref<4xf32>)
+//   3. Entry block arguments `^bb0(...)` match `(ins..., outs...)` 1-to-1 in
+//      count and type.
+//   4. The `taskflow.yield` terminator matches task results in count and type.
+LogicalResult TaskflowTaskOp::verify() {
+  for (Type t : getResults().getTypes()) {
+    if (isa<BaseMemRefType>(t)) {
+      return emitOpError(
+          "results must not contain memref types; use outs(...) instead");
+    }
   }
 
-  // Parses done_writes.
-  if (succeeded(parser.parseOptionalKeyword("done_writes"))) {
-    if (parser.parseLParen() || parser.parseOperandList(write_operands) ||
-        parser.parseColonTypeList(write_types) || parser.parseRParen())
-      return failure();
+  if (hasTensorSemantics() && hasMemRefOperands()) {
+    return emitOpError("cannot mix tensor value semantics with memref "
+                       "operands on the same task");
   }
 
-  // Parses values.
-  if (succeeded(parser.parseOptionalKeyword("values"))) {
-    if (parser.parseLParen() || parser.parseOperandList(value_operands) ||
-        parser.parseColonTypeList(value_types) || parser.parseRParen())
-      return failure();
+  if (getBody().empty()) {
+    return emitOpError("task body must contain a single block");
   }
 
-  if (parser.resolveOperands(read_operands, read_types,
-                             parser.getCurrentLocation(), result.operands) ||
-      parser.resolveOperands(write_operands, write_types,
-                             parser.getCurrentLocation(), result.operands) ||
-      parser.resolveOperands(value_operands, value_types,
-                             parser.getCurrentLocation(), result.operands))
-    return failure();
+  Block &entry = getBody().front();
+  SmallVector<Type> expected_arg_types;
+  expected_arg_types.append(getInputs().getTypes().begin(),
+                            getInputs().getTypes().end());
+  expected_arg_types.append(getOutputs().getTypes().begin(),
+                            getOutputs().getTypes().end());
 
-  result.addAttribute("operandSegmentSizes",
-                      parser.getBuilder().getDenseI32ArrayAttr(
-                          {static_cast<int32_t>(read_operands.size()),
-                           static_cast<int32_t>(write_operands.size()),
-                           static_cast<int32_t>(value_operands.size())}));
+  if (entry.getNumArguments() != expected_arg_types.size()) {
+    return emitOpError("entry block argument count (")
+           << entry.getNumArguments() << ") does not match task operand count ("
+           << expected_arg_types.size() << ")";
+  }
+  for (auto [idx, actual_type, expected_type] :
+       llvm::enumerate(entry.getArgumentTypes(), expected_arg_types)) {
+    if (actual_type != expected_type) {
+      return emitOpError("entry block argument #")
+             << idx << " type (" << actual_type
+             << ") does not match task operand type (" << expected_type << ")";
+    }
+  }
+
+  auto yield_op = getYieldOp();
+  if (!yield_op) {
+    return emitOpError("task body must terminate with taskflow.yield");
+  }
+  if (yield_op.getResults().getTypes() != getResults().getTypes()) {
+    return emitOpError(
+        "taskflow.yield operand types do not match task result types");
+  }
 
   return success();
 }
 
-void TaskflowYieldOp::print(OpAsmPrinter &printer) {
-  if (!getDoneReads().empty()) {
-    printer << " done_reads(";
-    llvm::interleaveComma(getDoneReads(), printer);
-    printer << " : ";
-    llvm::interleaveComma(getDoneReads().getTypes(), printer);
-    printer << ")";
-  }
+//===----------------------------------------------------------------------===//
+// TaskflowYieldOp
+//===----------------------------------------------------------------------===//
 
-  if (!getDoneWrites().empty()) {
-    printer << " done_writes(";
-    llvm::interleaveComma(getDoneWrites(), printer);
-    printer << " : ";
-    llvm::interleaveComma(getDoneWrites().getTypes(), printer);
-    printer << ")";
+// Output buffers are passed in-place via `outs(...)`, so `taskflow.yield` may
+// only return tensor values (pre-bufferization) or scalar values.
+LogicalResult TaskflowYieldOp::verify() {
+  for (Type t : getResults().getTypes()) {
+    if (isa<BaseMemRefType>(t)) {
+      return emitOpError(
+          "taskflow.yield must not yield memref types; use outs(...) instead");
+    }
   }
-
-  if (!getValueResults().empty()) {
-    printer << " values(";
-    llvm::interleaveComma(getValueResults(), printer);
-    printer << " : ";
-    llvm::interleaveComma(getValueResults().getTypes(), printer);
-    printer << ")";
-  }
+  return success();
 }
