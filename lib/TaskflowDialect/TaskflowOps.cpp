@@ -19,8 +19,8 @@ using namespace mlir::taskflow;
 
 ParseResult TaskflowTaskOp::parse(OpAsmParser &parser, OperationState &result) {
   StringAttr task_name;
-  if (succeeded(parser.parseOptionalSymbolName(task_name))) {
-    result.addAttribute("task_name", task_name);
+  if (parser.parseSymbolName(task_name, "task_name", result.attributes)) {
+    return failure();
   }
 
   // Parses optional ins(%a, %b : type1, type2).
@@ -153,13 +153,14 @@ SmallVector<Value> TaskflowTaskOp::getReadMemRefs() {
   return memrefs;
 }
 
-OperandRange TaskflowTaskOp::getValueInputs() {
-  unsigned start = 0;
-  OperandRange inputs = getInputs();
-  while (start < inputs.size() && isa<BaseMemRefType>(inputs[start].getType())) {
-    ++start;
+SmallVector<Value> TaskflowTaskOp::getValueInputs() {
+  SmallVector<Value> values;
+  for (Value v : getInputs()) {
+    if (!isa<BaseMemRefType>(v.getType())) {
+      values.push_back(v);
+    }
   }
-  return inputs.drop_front(start);
+  return values;
 }
 
 BlockArgument TaskflowTaskOp::getInputBlockArg(unsigned idx) {
@@ -274,8 +275,8 @@ Value mlir::taskflow::resolveRootMemRef(Value value) {
   return value;
 }
 
-// Extracts direct producer -> consumer edges across tasks in `block` from both
-// SSA value edges (tensor/scalar results) and program-order shared-buffer
+// Extracts direct producer -> consumer edges across tasks within a block from
+// both SSA value edges (tensor/scalar results) and program-order shared-buffer
 // RAW, WAW, and sparse WAR dependencies.
 SmallVector<std::pair<TaskflowTaskOp, TaskflowTaskOp>>
 mlir::taskflow::collectBlockTaskDependencies(Block &block) {

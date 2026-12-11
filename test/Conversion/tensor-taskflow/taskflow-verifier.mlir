@@ -27,6 +27,65 @@ func.func @valid_tensor_task(%arg0: tensor<16xf32>, %arg1: tensor<16xf32>) -> te
 
 // -----
 
+// Valid post-bufferized memref-level taskflow.task roundtrip (void and scalar-returning).
+func.func @valid_memref_task(%in: memref<4xi32>, %rw: memref<4xi32>, %val: i32) -> i32 {
+  taskflow.task @StoreTask ins(%in, %val : memref<4xi32>, i32) outs(%rw : memref<4xi32>)
+      : (memref<4xi32>, i32, memref<4xi32>) -> () {
+  ^bb0(%a: memref<4xi32>, %v: i32, %b: memref<4xi32>):
+    affine.for %i = 0 to 4 {
+      %x = affine.load %a[%i] : memref<4xi32>
+      %y = arith.addi %x, %v : i32
+      affine.store %y, %b[%i] : memref<4xi32>
+    }
+    taskflow.yield
+  }
+  %res = taskflow.task @ReadModifyWriteScalar ins(%rw, %val : memref<4xi32>, i32) outs(%rw : memref<4xi32>)
+      : (memref<4xi32>, i32, memref<4xi32>) -> (i32) {
+  ^bb0(%r: memref<4xi32>, %v: i32, %w: memref<4xi32>):
+    %0 = affine.load %w[0] : memref<4xi32>
+    %1 = arith.addi %0, %v : i32
+    affine.store %1, %w[0] : memref<4xi32>
+    taskflow.yield %1 : i32
+  }
+  return %res : i32
+}
+
+// CHECK:      module {
+// CHECK-NEXT:   func.func @valid_memref_task(%arg0: memref<4xi32>, %arg1: memref<4xi32>, %arg2: i32) -> i32 {
+// CHECK-NEXT:     taskflow.task @StoreTask ins(%arg0, %arg2 : memref<4xi32>, i32) outs(%arg1 : memref<4xi32>) : (memref<4xi32>, i32, memref<4xi32>) -> () {
+// CHECK-NEXT:     ^bb0(%arg3: memref<4xi32>, %arg4: i32, %arg5: memref<4xi32>):
+// CHECK-NEXT:       affine.for %arg6 = 0 to 4 {
+// CHECK-NEXT:         %1 = affine.load %arg3[%arg6] : memref<4xi32>
+// CHECK-NEXT:         %2 = arith.addi %1, %arg4 : i32
+// CHECK-NEXT:         affine.store %2, %arg5[%arg6] : memref<4xi32>
+// CHECK-NEXT:       }
+// CHECK-NEXT:       taskflow.yield
+// CHECK-NEXT:     }
+// CHECK-NEXT:     %0 = taskflow.task @ReadModifyWriteScalar ins(%arg1, %arg2 : memref<4xi32>, i32) outs(%arg1 : memref<4xi32>) : (memref<4xi32>, i32, memref<4xi32>) -> (i32) {
+// CHECK-NEXT:     ^bb0(%arg3: memref<4xi32>, %arg4: i32, %arg5: memref<4xi32>):
+// CHECK-NEXT:       %1 = affine.load %arg5[0] : memref<4xi32>
+// CHECK-NEXT:       %2 = arith.addi %1, %arg4 : i32
+// CHECK-NEXT:       affine.store %2, %arg5[0] : memref<4xi32>
+// CHECK-NEXT:       taskflow.yield %2 : i32
+// CHECK-NEXT:     }
+// CHECK-NEXT:     return %0 : i32
+// CHECK-NEXT:   }
+// CHECK-NEXT: }
+
+// -----
+
+// Missing @TaskName symbol must emit a parse error instead of crashing.
+func.func @invalid_missing_task_name(%t: tensor<4xf32>) {
+  // expected-error @below {{custom op 'taskflow.task' expected valid '@'-identifier for symbol name}}
+  taskflow.task ins(%t : tensor<4xf32>) : (tensor<4xf32>) -> () {
+  ^bb0(%a: tensor<4xf32>):
+    taskflow.yield
+  }
+  return
+}
+
+// -----
+
 // Memref must not appear in task results.
 func.func @invalid_memref_result(%arg0: memref<4xi32>) {
   // expected-error @below {{results must not contain memref types; use outs(...) instead}}

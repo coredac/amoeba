@@ -20,6 +20,15 @@ func.func @producer_consumer_chain(%arg0: tensor<16xf32>, %arg1: tensor<16xf32>,
   return %1 : tensor<16xf32>
 }
 
+func.func @fill_and_matmul_accumulator(%arg0: tensor<4x4xf32>, %arg1: tensor<4x4xf32>) -> tensor<4x4xf32> {
+  %cst = arith.constant 0.0 : f32
+  %e = tensor.empty() : tensor<4x4xf32>
+  %init = linalg.fill ins(%cst : f32) outs(%e : tensor<4x4xf32>) -> tensor<4x4xf32>
+  %res = linalg.matmul ins(%arg0, %arg1 : tensor<4x4xf32>, tensor<4x4xf32>)
+                       outs(%init : tensor<4x4xf32>) -> tensor<4x4xf32>
+  return %res : tensor<4x4xf32>
+}
+
 func.func @dynamic_shape_add(%arg0: tensor<?xf32>, %arg1: tensor<?xf32>) -> tensor<?xf32> {
   %c0 = arith.constant 0 : index
   %d0 = tensor.dim %arg0, %c0 : tensor<?xf32>
@@ -78,6 +87,21 @@ func.func @zero_d_scalar_not_wrapped(%arg0: tensor<f32>, %arg1: tensor<f32>) -> 
 // CHECK-NEXT:       taskflow.yield %3 : tensor<16xf32>
 // CHECK-NEXT:     }
 // CHECK-NEXT:     return %1 : tensor<16xf32>
+// CHECK-NEXT:   }
+// CHECK-NEXT:   func.func @fill_and_matmul_accumulator(%arg0: tensor<4x4xf32>, %arg1: tensor<4x4xf32>) -> tensor<4x4xf32> {
+// CHECK-NEXT:     %cst = arith.constant 0.000000e+00 : f32
+// CHECK-NEXT:     %0 = taskflow.task @Task_0 ins(%cst : f32) : (f32) -> (tensor<4x4xf32>) {
+// CHECK-NEXT:     ^bb0(%arg2: f32):
+// CHECK-NEXT:       %2 = tensor.empty() : tensor<4x4xf32>
+// CHECK-NEXT:       %3 = linalg.fill ins(%arg2 : f32) outs(%2 : tensor<4x4xf32>) -> tensor<4x4xf32>
+// CHECK-NEXT:       taskflow.yield %3 : tensor<4x4xf32>
+// CHECK-NEXT:     }
+// CHECK-NEXT:     %1 = taskflow.task @Task_1 ins(%arg0, %arg1, %0 : tensor<4x4xf32>, tensor<4x4xf32>, tensor<4x4xf32>) : (tensor<4x4xf32>, tensor<4x4xf32>, tensor<4x4xf32>) -> (tensor<4x4xf32>) {
+// CHECK-NEXT:     ^bb0(%arg2: tensor<4x4xf32>, %arg3: tensor<4x4xf32>, %arg4: tensor<4x4xf32>):
+// CHECK-NEXT:       %2 = linalg.matmul ins(%arg2, %arg3 : tensor<4x4xf32>, tensor<4x4xf32>) outs(%arg4 : tensor<4x4xf32>) -> tensor<4x4xf32>
+// CHECK-NEXT:       taskflow.yield %2 : tensor<4x4xf32>
+// CHECK-NEXT:     }
+// CHECK-NEXT:     return %1 : tensor<4x4xf32>
 // CHECK-NEXT:   }
 // CHECK-NEXT:   func.func @dynamic_shape_add(%arg0: tensor<?xf32>, %arg1: tensor<?xf32>) -> tensor<?xf32> {
 // CHECK-NEXT:     %c0 = arith.constant 0 : index

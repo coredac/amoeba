@@ -35,7 +35,7 @@ namespace mlir::taskflow {
 Value resolveRootMemRef(Value value);
 
 /// Computes direct producer -> consumer edges across all `taskflow.task` ops
-/// in `block`, combining SSA value edges with program-order RAW, WAW, and
+/// within a block, combining SSA value edges with program-order RAW, WAW, and
 /// sparse WAR shared-buffer dependencies.
 SmallVector<std::pair<TaskflowTaskOp, TaskflowTaskOp>>
 collectBlockTaskDependencies(Block &block);

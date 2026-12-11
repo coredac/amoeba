@@ -137,7 +137,7 @@ def TaskflowTaskOp
     llvm::SmallVector<mlir::Value> getReadMemRefs();
 
     /// Returns the non-memref operands in ins(...).
-    mlir::OperandRange getValueInputs();
+    llvm::SmallVector<mlir::Value> getValueInputs();
 
     /// Returns the entry block argument corresponding to inputs[idx].
     mlir::BlockArgument getInputBlockArg(unsigned idx);
