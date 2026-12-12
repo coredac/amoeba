@@ -53,19 +53,19 @@
 // NEURA:          taskflow.task @Task_3 ins(%arg0, %alloc, %alloc_3, %dim : memref<?x64xf32>, memref<64x64xf32>, memref<?x64xf32>, index) outs(%alloc_3 : memref<?x64xf32>) {dlp_replicable = true, runtime_managable = true} : (memref<?x64xf32>, memref<64x64xf32>, memref<?x64xf32>, index, memref<?x64xf32>) -> () {
 // NEURA-NEXT:     ^bb0(%arg2: memref<?x64xf32>, %arg3: memref<64x64xf32>, %arg4: memref<?x64xf32>, %arg5: index, %arg6: memref<?x64xf32>):
 // NEURA-NEXT:       %c64 = arith.constant 64 : index
-// NEURA-NEXT:       %c0_20 = arith.constant 0 : index
+// NEURA-NEXT:       %c0_13 = arith.constant 0 : index
 // NEURA-NEXT:       %c1 = arith.constant 1 : index
-// NEURA-NEXT:       %4 = taskflow.counter from %c0_20 to %arg5 step %c1 attributes {counter_dynamism = "symbol_bound", counter_hierarchy = "root", counter_id = 0 : i32} : index
-// NEURA-NEXT:       %5 = taskflow.counter parent(%4 : index) from %c0_20 to %c64 step %c1 attributes {counter_dynamism = "constant_bound", counter_hierarchy = "relay", counter_id = 1 : i32} : index
-// NEURA-NEXT:       %6 = taskflow.counter parent(%5 : index) from %c0_20 to %c64 step %c1 attributes {counter_dynamism = "constant_bound", counter_hierarchy = "leaf", counter_id = 2 : i32} : index
+// NEURA-NEXT:       %4 = taskflow.counter from %c0_13 to %arg5 step %c1 attributes {counter_dynamism = "symbol_bound", counter_hierarchy = "root", counter_id = 0 : i32} : index
+// NEURA-NEXT:       %5 = taskflow.counter parent(%4 : index) from %c0_13 to %c64 step %c1 attributes {counter_dynamism = "constant_bound", counter_hierarchy = "relay", counter_id = 1 : i32} : index
+// NEURA-NEXT:       %6 = taskflow.counter parent(%5 : index) from %c0_13 to %c64 step %c1 attributes {counter_dynamism = "constant_bound", counter_hierarchy = "leaf", counter_id = 2 : i32} : index
 // NEURA-NEXT:       neura.kernel inputs(%arg2, %arg3, %arg6, %arg5 : memref<?x64xf32>, memref<64x64xf32>, memref<?x64xf32>, index) {
 // NEURA-NEXT:       ^bb0(%arg7: memref<?x64xf32>, %arg8: memref<64x64xf32>, %arg9: memref<?x64xf32>, %arg10: index):
-// NEURA-NEXT:         %c64_21 = arith.constant 64 : index
-// NEURA-NEXT:         %c0_22 = arith.constant 0 : index
-// NEURA-NEXT:         %c1_23 = arith.constant 1 : index
-// NEURA-NEXT:         %7 = neura.counter from %c0_22 : index to %arg10 : index step %c1_23 : index attributes {counter_dynamism = "symbol_bound", counter_hierarchy = "root", counter_id = 0 : i32} -> index
-// NEURA-NEXT:         %8 = neura.counter from %c0_22 : index to %c64_21 : index step %c1_23 : index attributes {counter_dynamism = "constant_bound", counter_hierarchy = "relay", counter_id = 1 : i32} -> index
-// NEURA-NEXT:         %9 = neura.counter from %c0_22 : index to %c64_21 : index step %c1_23 : index attributes {counter_dynamism = "constant_bound", counter_hierarchy = "leaf", counter_id = 2 : i32} -> index
+// NEURA-NEXT:         %c64_14 = arith.constant 64 : index
+// NEURA-NEXT:         %c0_15 = arith.constant 0 : index
+// NEURA-NEXT:         %c1_16 = arith.constant 1 : index
+// NEURA-NEXT:         %7 = neura.counter from %c0_15 : index to %arg10 : index step %c1_16 : index attributes {counter_dynamism = "symbol_bound", counter_hierarchy = "root", counter_id = 0 : i32} -> index
+// NEURA-NEXT:         %8 = neura.counter from %c0_15 : index to %c64_14 : index step %c1_16 : index attributes {counter_dynamism = "constant_bound", counter_hierarchy = "relay", counter_id = 1 : i32} -> index
+// NEURA-NEXT:         %9 = neura.counter from %c0_15 : index to %c64_14 : index step %c1_16 : index attributes {counter_dynamism = "constant_bound", counter_hierarchy = "leaf", counter_id = 2 : i32} -> index
 // NEURA-NEXT:         %10 = memref.load %arg7[%7, %9] : memref<?x64xf32>
 // NEURA-NEXT:         %11 = memref.load %arg8[%9, %8] : memref<64x64xf32>
 // NEURA-NEXT:         %12 = memref.load %arg9[%7, %8] : memref<?x64xf32>
