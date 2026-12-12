@@ -4,8 +4,6 @@
 #include "mlir/IR/BuiltinTypes.h"
 #include "mlir/IR/DialectImplementation.h"
 #include "mlir/IR/OpImplementation.h"
-#include "llvm/ADT/DenseMap.h"
-#include "llvm/ADT/SetVector.h"
 
 using namespace mlir;
 using namespace mlir::taskflow;
@@ -281,68 +279,4 @@ LogicalResult TaskflowYieldOp::verify() {
     }
   }
   return success();
-}
-
-//===----------------------------------------------------------------------===//
-// Task Dependency Helpers
-//===----------------------------------------------------------------------===//
-
-// Extracts producer -> consumer dependency edges across tasks within a block.
-//
-// In post-bufferized IR, a task writes into physical `outs(...)` buffers
-// directly without returning memref SSA values, so `%buf.getDefiningOp()`
-// points to `memref.alloc()` (or a block argument) rather than the producer
-// task. This helper recovers producer -> consumer edges from:
-//   1. Direct SSA value edges (tensor or scalar task results).
-//   2. RAW buffer edges (`outs(%buf)` of a producer -> `ins(%buf)` of a
-//      downstream consumer).
-//
-// Example:
-//   %buf = memref.alloc() : memref<16xf32>
-//   taskflow.task @Task_0 ins(%a)   outs(%buf)  // produces %buf
-//   taskflow.task @Task_1 ins(%buf) outs(%out1) // RAW edge: Task_0 -> Task_1
-//   taskflow.task @Task_2 ins(%buf) outs(%out2) // RAW edge: Task_0 -> Task_2
-SmallVector<std::pair<TaskflowTaskOp, TaskflowTaskOp>>
-mlir::taskflow::collectBlockTaskDependencies(Block &block) {
-  SetVector<std::pair<Operation *, Operation *>> unique_edges;
-  DenseMap<Value, TaskflowTaskOp> latest_writer;
-
-  auto add_edge = [&](TaskflowTaskOp producer, TaskflowTaskOp consumer) {
-    if (producer && consumer && producer != consumer) {
-      unique_edges.insert({producer.getOperation(), consumer.getOperation()});
-    }
-  };
-
-  for (Operation &op : block) {
-    auto task = dyn_cast<TaskflowTaskOp>(&op);
-    if (!task) {
-      continue;
-    }
-
-    // 1. Direct SSA value edges from upstream task results.
-    for (Value operand : task->getOperands()) {
-      if (auto producer = operand.getDefiningOp<TaskflowTaskOp>()) {
-        add_edge(producer, task);
-      }
-    }
-
-    // 2. RAW memory edges from the task that wrote each `ins(...)` buffer.
-    for (Value mem : task.getReadMemRefs()) {
-      if (auto writer = latest_writer.lookup(mem)) {
-        add_edge(writer, task);
-      }
-    }
-
-    // Record this task as the producer of its `outs(...)` buffers.
-    for (Value mem : task.getOutputs()) {
-      latest_writer[mem] = task;
-    }
-  }
-
-  SmallVector<std::pair<TaskflowTaskOp, TaskflowTaskOp>> result;
-  result.reserve(unique_edges.size());
-  for (auto [p, c] : unique_edges) {
-    result.emplace_back(cast<TaskflowTaskOp>(p), cast<TaskflowTaskOp>(c));
-  }
-  return result;
 }

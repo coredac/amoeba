@@ -10,8 +10,6 @@
 #include "mlir/Interfaces/ControlFlowInterfaces.h"
 #include "mlir/Interfaces/InferTypeOpInterface.h"
 #include "mlir/Interfaces/SideEffectInterfaces.h"
-#include "llvm/ADT/SmallVector.h"
-#include <utility>
 
 // First includes the interface declarations.
 #define GET_OP_INTERFACE_CLASSES
@@ -27,15 +25,5 @@
 #define GET_OP_CLASSES
 #include "TaskflowDialect/Taskflow.h.inc"
 #undef GET_OP_CLASSES
-
-namespace mlir::taskflow {
-
-/// Computes direct producer -> consumer edges across all `taskflow.task` ops
-/// within a block, combining direct SSA value edges with `outs(%buf)` ->
-/// `ins(%buf)` RAW buffer dependencies.
-SmallVector<std::pair<TaskflowTaskOp, TaskflowTaskOp>>
-collectBlockTaskDependencies(Block &block);
-
-} // namespace mlir::taskflow
 
 #endif // TASKFLOW_OPS_H
