@@ -1,1010 +1,642 @@
 //===- MemoryAccessStreamingFusion.cpp - Fuses tasks by memory deps -------===//
 //
-// This pass identifies and fuses taskflow.task operations that are connected
-// by memory access dependencies (one task writes a memref, another reads it).
-// It eliminates intermediate memref allocations and converts memory access
-// dependencies into direct SSA value dependencies.
+// Fuses producer-consumer `taskflow.task` pairs connected by a single-reader
+// intermediate memref buffer (`outs(%tmp)` -> `ins(%tmp)`), forwarding the
+// stored value directly in registers across shared `affine.for` loop nests and
+// erasing dead intermediate `memref.alloc` buffers.
 //
 //===----------------------------------------------------------------------===//
 
+#include "TaskflowDialect/Analysis/TaskflowDependencyAnalysis.h"
 #include "TaskflowDialect/TaskflowDialect.h"
 #include "TaskflowDialect/TaskflowOps.h"
 #include "TaskflowDialect/TaskflowPasses.h"
 
 #include "mlir/Dialect/Affine/IR/AffineOps.h"
-#include "mlir/Dialect/Arith/IR/Arith.h"
 #include "mlir/Dialect/Func/IR/FuncOps.h"
 #include "mlir/Dialect/MemRef/IR/MemRef.h"
+#include "mlir/IR/AffineExpr.h"
 #include "mlir/IR/Builders.h"
-#include "mlir/IR/BuiltinOps.h"
-#include "mlir/IR/Dominance.h"
 #include "mlir/IR/IRMapping.h"
+#include "mlir/IR/Matchers.h"
+#include "mlir/Interfaces/SideEffectInterfaces.h"
 #include "mlir/Pass/Pass.h"
-#include "mlir/Support/TypeID.h"
 #include "llvm/ADT/DenseMap.h"
+#include "llvm/ADT/DenseSet.h"
+#include "llvm/ADT/SmallPtrSet.h"
 #include "llvm/ADT/SmallVector.h"
 #include "llvm/Support/Debug.h"
+
+#define DEBUG_TYPE "memory-access-streaming-fusion"
 
 using namespace mlir;
 using namespace mlir::taskflow;
 
 namespace {
 
-//===----------------------------------------------------------------------===//
-// Task Information and Dependency Analysis.
-//===----------------------------------------------------------------------===//
-
-// Stores information about a single task and its memory dependencies.
-struct TaskInfo {
-  taskflow::TaskflowTaskOp task_op;
-
-  // Memrefs accessed by this task.
-  SmallVector<Value> read_memrefs;
-  SmallVector<Value> write_memrefs;
-
-  // Memory dependency graph edges.
-  // Upstream producers: tasks whose write_memrefs this task reads from.
-  // e.g., if Task A writes %alloc and this task reads %alloc,
-  //        then Task A is in this->memory_writers.
-  SmallVector<TaskInfo *> memory_writers;
-
-  // Downstream consumers: tasks that read from this task's write_memrefs.
-  // e.g., if this task writes %alloc and Task B reads %alloc,
-  //        then Task B is in this->memory_readers.
-  SmallVector<TaskInfo *> memory_readers;
-
-  // SSA value inputs (true producer-consumer dependencies).
-  SmallVector<Value> value_inputs;
-
-  TaskInfo() : task_op(nullptr) {}
-  TaskInfo(taskflow::TaskflowTaskOp op) : task_op(op) {}
-};
-
-// Represents a candidate pair of tasks that can be fused.
 struct FusionCandidate {
-  TaskInfo *memory_writer;   // Task that writes the intermediate memref.
-  TaskInfo *memory_reader;   // Task that reads the intermediate memref.
-  Value intermediate_memref; // The memref to be eliminated.
-  int fusion_benefit;        // Fusion benefit score for greedy selection.
-
-  FusionCandidate(TaskInfo *writer, TaskInfo *reader, Value memref, int benefit)
-      : memory_writer(writer), memory_reader(reader),
-        intermediate_memref(memref), fusion_benefit(benefit) {}
+  TaskflowTaskOp writer;
+  TaskflowTaskOp reader;
+  Value intermediate;
+  int benefit;
 };
 
 //===----------------------------------------------------------------------===//
-// Memory Dependency Graph Builder
+// Loop-nest & legality helpers
 //===----------------------------------------------------------------------===//
 
-// Builds the memory dependency graph for all tasks in the function.
-class MemoryDependencyAnalysis {
-public:
-  MemoryDependencyAnalysis(func::FuncOp func_op) : func_op(func_op) {}
-
-  // Analyzes all tasks and builds the memory dependency graph.
-  void analyze(DenseMap<Operation *, TaskInfo> &task_map) {
-    // Collects all task operations.
-    SmallVector<taskflow::TaskflowTaskOp> tasks;
-    this->func_op.walk([&](taskflow::TaskflowTaskOp task_op) {
-      tasks.push_back(task_op);
-      task_map[task_op.getOperation()] = TaskInfo(task_op);
-    });
-
-    // Extracts memref accesses for each task.
-    for (auto task_op : tasks) {
-      auto &task_info = task_map[task_op.getOperation()];
-      extractMemrefAccesses(task_op, task_info);
+// Walks a chain of single nested `affine.for` loops starting from `outermost`.
+// Stops at the first level containing zero or multiple child `affine.for` ops.
+static SmallVector<affine::AffineForOp>
+collectNestedLoopChain(affine::AffineForOp outermost) {
+  SmallVector<affine::AffineForOp> chain;
+  affine::AffineForOp current = outermost;
+  while (current) {
+    chain.push_back(current);
+    affine::AffineForOp nested = nullptr;
+    for (Operation &op : current.getBody()->getOperations()) {
+      if (auto for_op = dyn_cast<affine::AffineForOp>(op)) {
+        if (nested) {
+          nested = nullptr;
+          break;
+        }
+        nested = for_op;
+      }
     }
-
-    // Builds memory dependency edges.
-    buildMemoryDependencies(tasks, task_map);
+    current = nested;
   }
+  return chain;
+}
 
-private:
-  // Extracts read and write memrefs from a task operation.
-  void extractMemrefAccesses(taskflow::TaskflowTaskOp task_op,
-                             TaskInfo &task_info) {
-    // Extracts read memrefs from the task operands.
-    for (Value memref : task_op.getWillReads()) {
-      task_info.read_memrefs.push_back(memref);
-    }
-
-    // Extracts write memrefs from the task operands.
-    for (Value memref : task_op.getWillWrites()) {
-      task_info.write_memrefs.push_back(memref);
-    }
-
-    // Extracts value inputs (SSA producer-consumer dependencies).
-    for (Value input : task_op.getValueInputs()) {
-      task_info.value_inputs.push_back(input);
+// Extracts the unique top-level `affine.for` chain from `task_op`, or returns
+// an empty vector if zero or multiple top-level loops exist.
+static SmallVector<affine::AffineForOp>
+extractTaskLoopChain(TaskflowTaskOp task_op) {
+  affine::AffineForOp outermost = nullptr;
+  for (Operation &op : task_op.getBody().front()) {
+    if (auto for_op = dyn_cast<affine::AffineForOp>(op)) {
+      if (outermost) {
+        return {};
+      }
+      outermost = for_op;
     }
   }
+  if (!outermost) {
+    return {};
+  }
+  return collectNestedLoopChain(outermost);
+}
 
-  // Builds memory dependency edges between tasks by tracing SSA value flow.
-  //
-  // The two sets of read/write memrefs serve distinct purposes:
-  //   - read/write_memrefs: carry SSA values (write_outputs results from
-  //     upstream tasks). These encode memory ordering (RAW, WAW, WAR deps).
-  //   - original_read/write_memrefs: track the physical %alloc buffers.
-  //     These are used later to identify intermediate memrefs to eliminate.
-  //
-  // This function builds the dependency graph using the SSA value flow:
-  //   If Task B's read_memrefs or write_memrefs contains a value produced
-  //   by Task A's write_outputs, then Task A → Task B is a dependency.
-  //
-  // Example:
-  //   %alloc = memref.alloc()
-  //   %wo_A = taskflow.task @A write_memrefs(%alloc) ...
-  //   %wo_B = taskflow.task @B read_memrefs(%wo_A) write_memrefs(%wo_A) ...
-  //   Here %wo_A in B's read_memrefs → RAW dep (A→B),
-  //        %wo_A in B's write_memrefs → WAW dep (A→B).
-  void buildMemoryDependencies(ArrayRef<taskflow::TaskflowTaskOp> tasks,
-                               DenseMap<Operation *, TaskInfo> &task_map) {
-    // Maps each write_outputs SSA value to the task that produces it.
-    DenseMap<Value, TaskInfo *> write_output_to_producer;
-
-    for (auto task_op : tasks) {
-      auto &task_info = task_map[task_op.getOperation()];
-      // Map read_outputs for WAR dependency tracking.
-      for (Value ro : task_op.getDoneReads()) {
-        write_output_to_producer[ro] = &task_info;
-      }
-      for (Value wo : task_op.getDoneWrites()) {
-        write_output_to_producer[wo] = &task_info;
-      }
+// Returns true if both loop chains have equal depth, no `iter_args`, and
+// identical constant lower/upper bounds and steps.
+static bool areLoopBoundsCompatible(
+    SmallVectorImpl<affine::AffineForOp> &writer_loops,
+    SmallVectorImpl<affine::AffineForOp> &reader_loops) {
+  if (writer_loops.empty() || writer_loops.size() != reader_loops.size()) {
+    return false;
+  }
+  for (size_t i = 0; i < writer_loops.size(); ++i) {
+    if (!writer_loops[i].getInits().empty() ||
+        !reader_loops[i].getInits().empty() ||
+        !writer_loops[i].hasConstantBounds() ||
+        !reader_loops[i].hasConstantBounds() ||
+        writer_loops[i].getConstantLowerBound() !=
+            reader_loops[i].getConstantLowerBound() ||
+        writer_loops[i].getConstantUpperBound() !=
+            reader_loops[i].getConstantUpperBound() ||
+        writer_loops[i].getStepAsInt() != reader_loops[i].getStepAsInt()) {
+      return false;
     }
+  }
+  return true;
+}
 
-    // For each task, check if its read/write_memrefs consume another
-    // task's write_outputs. If so, establish a dependency edge.
-    for (auto task_op : tasks) {
-      auto &task_info = task_map[task_op.getOperation()];
-      DenseSet<TaskInfo *> seen_writers;
-
-      auto addDependencyIfProduced = [&](Value operand) {
-        auto it = write_output_to_producer.find(operand);
-        if (it == write_output_to_producer.end()) {
-          return;
+// Finds the unique shared intermediate memref written by `writer` (`outs`) and
+// read by `reader` (`ins`). Returns nullptr if none exist or if any other
+// writer output aliases a reader input.
+static Value findUniqueIntermediateMemref(TaskflowTaskOp writer,
+                                          TaskflowTaskOp reader) {
+  SmallVector<Value> reader_reads = reader.getReadMemRefs();
+  Value found = nullptr;
+  for (Value write_buf : writer.getOutputs()) {
+    for (Value read_buf : reader_reads) {
+      if (write_buf == read_buf) {
+        if (found && found != write_buf) {
+          return nullptr;
         }
-        TaskInfo *writer = it->second;
-        if (writer == &task_info) {
-          return; // No self-dependency.
-        }
-        if (!seen_writers.insert(writer).second) {
-          return; // Deduplicate (same value may appear in both read and
-                  // write).
-        }
-        task_info.memory_writers.push_back(writer);
-        writer->memory_readers.push_back(&task_info);
-      };
-
-      // RAW: read_memrefs consuming a write_outputs value.
-      for (Value operand : task_op.getWillReads()) {
-        addDependencyIfProduced(operand);
-      }
-
-      // WAW/WAR: write_memrefs consuming a write_outputs value.
-      for (Value operand : task_op.getWillWrites()) {
-        addDependencyIfProduced(operand);
+        found = write_buf;
+      } else if (mayAliasMemRef(write_buf, read_buf)) {
+        return nullptr;
       }
     }
   }
+  return found;
+}
 
-  func::FuncOp func_op;
-};
+// Verifies that `writer_op`'s store to `intermediate` and `reader_op`'s loads
+// from `intermediate` execute at identical affine coordinates in the innermost
+// loop and leave no unmapped outer/intermediate operations behind:
+//   Before: writer `affine.store %v, %tmp[%i, %j]`;
+//           reader `affine.load %tmp[%i, %j]`
+//   After:  reader uses `%v` directly in the shared `(%i, %j)` iteration.
+static bool canStreamIntermediateInRegisters(
+    TaskflowTaskOp writer_op, TaskflowTaskOp reader_op,
+    SmallVectorImpl<affine::AffineForOp> &writer_loops,
+    SmallVectorImpl<affine::AffineForOp> &reader_loops, Value intermediate) {
+  Block &writer_body = writer_op.getBody().front();
+  Block &reader_body = reader_op.getBody().front();
 
-//===----------------------------------------------------------------------===//
-// Fusion Candidate Identification
-//===----------------------------------------------------------------------===//
+  // Reject in-place RMW where `writer_op` also reads `intermediate`.
+  if (llvm::is_contained(writer_op.getInputs(), intermediate)) {
+    return false;
+  }
 
-// Identifies viable fusion candidates using greedy strategy.
-class FusionCandidateIdentifier {
-public:
-  FusionCandidateIdentifier(DenseMap<Operation *, TaskInfo> &map)
-      : task_map(map) {}
+  for (Block *body : {&writer_body, &reader_body}) {
+    for (Operation &op : *body) {
+      if (!isa<affine::AffineForOp>(op) &&
+          !op.hasTrait<OpTrait::IsTerminator>() && !isPure(&op)) {
+        return false;
+      }
+    }
+  }
 
-  // Identifies all valid fusion candidates and sorts them by benefit.
-  SmallVector<FusionCandidate> identify() {
-    SmallVector<FusionCandidate> candidates;
+  // Only the innermost reader loop body is merged; non-innermost reader loops
+  // must be strictly perfectly nested.
+  for (size_t i = 0; i + 1 < reader_loops.size(); ++i) {
+    for (Operation &op : reader_loops[i].getBody()->getOperations()) {
+      if (&op != reader_loops[i + 1].getOperation() &&
+          !op.hasTrait<OpTrait::IsTerminator>()) {
+        return false;
+      }
+    }
+  }
 
-    // Iterates through all tasks to find fusion opportunities.
-    for (auto &entry : task_map) {
-      TaskInfo &task_info = entry.second;
+  unsigned w_num_ins = writer_op.getInputs().size();
+  BlockArgument writer_interm_arg = nullptr;
+  unsigned writer_interm_count = 0;
+  for (unsigned i = 0; i < writer_op.getOutputs().size(); ++i) {
+    if (writer_op.getOutputs()[i] == intermediate) {
+      writer_interm_arg = writer_body.getArgument(w_num_ins + i);
+      ++writer_interm_count;
+    }
+  }
+  BlockArgument reader_interm_arg = nullptr;
+  unsigned reader_interm_count = 0;
+  for (unsigned i = 0; i < reader_op.getInputs().size(); ++i) {
+    if (reader_op.getInputs()[i] == intermediate) {
+      reader_interm_arg = reader_body.getArgument(i);
+      ++reader_interm_count;
+    }
+  }
+  if (writer_interm_count != 1 || reader_interm_count != 1 ||
+      !writer_interm_arg.hasOneUse() || reader_interm_arg.use_empty()) {
+    return false;
+  }
 
-      // Checks if this task has exactly one memory reader (fusion condition).
-      if (task_info.memory_readers.size() == 1) {
-        TaskInfo *reader = task_info.memory_readers[0];
+  Block *writer_inner_block = writer_loops.back().getBody();
+  Block *reader_inner_block = reader_loops.back().getBody();
 
-        // Checks if fusion is valid.
-        if (canFuse(&task_info, reader)) {
-          // Finds the intermediate memref to eliminate.
-          Value intermediate = findIntermediateMemref(&task_info, reader);
-          if (intermediate) {
-            int benefit = calculateFusionBenefit(&task_info, reader);
-            candidates.emplace_back(&task_info, reader, intermediate, benefit);
+  auto store_op =
+      dyn_cast<affine::AffineStoreOp>(*writer_interm_arg.getUsers().begin());
+  if (!store_op || store_op->getBlock() != writer_inner_block ||
+      store_op.getMemRef() != writer_interm_arg) {
+    return false;
+  }
+
+  // Verify injectivity of `store_op` coordinates over all multi-trip writer
+  // loop IVs: each multi-trip IV must appear in an expression of the form
+  // `±d_k + c` so no two iterations overwrite the same intermediate element.
+  auto extract_unit_dim = [](AffineExpr expr,
+                             auto &self) -> std::optional<unsigned> {
+    if (auto dim = dyn_cast<AffineDimExpr>(expr)) {
+      return dim.getPosition();
+    }
+    if (auto bin = dyn_cast<AffineBinaryOpExpr>(expr)) {
+      if (bin.getKind() == AffineExprKind::Add) {
+        if (isa<AffineConstantExpr>(bin.getRHS())) {
+          return self(bin.getLHS(), self);
+        }
+        if (isa<AffineConstantExpr>(bin.getLHS())) {
+          return self(bin.getRHS(), self);
+        }
+      } else if (bin.getKind() == AffineExprKind::Mul) {
+        if (auto constant_expr = dyn_cast<AffineConstantExpr>(bin.getRHS())) {
+          if (constant_expr.getValue() == 1 || constant_expr.getValue() == -1) {
+            return self(bin.getLHS(), self);
           }
         }
       }
     }
+    return std::nullopt;
+  };
 
-    // Sorts candidates by fusion benefit (highest first) for greedy
-    // selection.
-    llvm::sort(candidates,
-               [](const FusionCandidate &a, const FusionCandidate &b) {
-                 return a.fusion_benefit > b.fusion_benefit;
-               });
-
-    return candidates;
+  AffineMap store_map = store_op.getAffineMap();
+  llvm::SmallPtrSet<Value, 4> injective_ivs;
+  for (AffineExpr result_expr : store_map.getResults()) {
+    if (auto dim_pos = extract_unit_dim(result_expr, extract_unit_dim)) {
+      if (*dim_pos < store_map.getNumDims()) {
+        injective_ivs.insert(store_op.getMapOperands()[*dim_pos]);
+      }
+    }
+  }
+  for (affine::AffineForOp loop : writer_loops) {
+    int64_t lb = loop.getConstantLowerBound();
+    int64_t ub = loop.getConstantUpperBound();
+    int64_t step = loop.getStepAsInt();
+    if (ub > lb && step > 0 &&
+        (static_cast<uint64_t>(ub) - static_cast<uint64_t>(lb)) >
+            static_cast<uint64_t>(step) &&
+        !injective_ivs.count(loop.getInductionVar())) {
+      return false;
+    }
   }
 
-private:
-  // Checks if two tasks can be fused.
-  bool canFuse(TaskInfo *writer, TaskInfo *reader) {
-    auto writer_op = writer->task_op;
-    auto reader_op = reader->task_op;
+  auto are_equivalent_coords = [&](Value w_val, Value r_val) -> bool {
+    for (size_t k = 0; k < writer_loops.size(); ++k) {
+      if (w_val == writer_loops[k].getInductionVar() &&
+          r_val == reader_loops[k].getInductionVar()) {
+        return true;
+      }
+    }
+    auto w_arg = dyn_cast<BlockArgument>(w_val);
+    auto r_arg = dyn_cast<BlockArgument>(r_val);
+    if (w_arg && r_arg && w_arg.getOwner() == &writer_body &&
+        r_arg.getOwner() == &reader_body &&
+        w_arg.getArgNumber() < writer_op.getInputs().size() &&
+        r_arg.getArgNumber() < reader_op.getInputs().size()) {
+      return writer_op.getInputs()[w_arg.getArgNumber()] ==
+             reader_op.getInputs()[r_arg.getArgNumber()];
+    }
+    Attribute w_const, r_const;
+    if (matchPattern(w_val, m_Constant(&w_const)) &&
+        matchPattern(r_val, m_Constant(&r_const))) {
+      return w_const == r_const;
+    }
+    return false;
+  };
 
-    // 0. Writers with value_outputs are not fusable.
-    //    The fused task only produces the reader's outputs, so the
-    //    writer's value_outputs would be lost. A future enhancement
-    //    could propagate them through the fused task.
-    if (!writer_op.getValueOutputs().empty()) {
-      llvm::errs() << "  canFuse: writer has value_outputs\n";
+  for (Operation *user : reader_interm_arg.getUsers()) {
+    auto load_op = dyn_cast<affine::AffineLoadOp>(user);
+    if (!load_op || load_op->getBlock() != reader_inner_block ||
+        load_op.getMemRef() != reader_interm_arg ||
+        load_op.getAffineMap() != store_op.getAffineMap() ||
+        load_op.getMapOperands().size() != store_op.getMapOperands().size()) {
       return false;
     }
-
-    // 1. Extracts loop nests from both tasks and checks bounds compatibility.
-    auto writer_loops = extractOutermostLoopNest(writer_op);
-    auto reader_loops = extractOutermostLoopNest(reader_op);
-
-    if (writer_loops.empty() || reader_loops.empty()) {
-      llvm::errs() << "  canFuse: empty loop nest\n";
-      return false;
-    }
-
-    if (!areLoopBoundsCompatible(writer_loops, reader_loops)) {
-      llvm::errs() << "  canFuse: incompatible loop bounds\n";
-      return false;
-    }
-
-    // 2. Checks that the intermediate memref is not used outside
-    //    writer/reader (e.g., not returned by the function).
-    Value intermediate = findIntermediateMemref(writer, reader);
-    if (!intermediate) {
-      return false;
-    }
-
-    for (Operation *user : intermediate.getUsers()) {
-      if (user == writer_op.getOperation() ||
-          user == reader_op.getOperation()) {
-        continue;
-      }
-      // Allow memref.alloc which defines it.
-      if (isa<memref::AllocOp>(user)) {
-        continue;
-      }
-      llvm::errs() << "  canFuse: intermediate memref has external use\n";
-      return false;
-    }
-
-    // 3. No cyclic dependency: writer must not read any original memref
-    //    that reader writes (excluding the intermediate itself).
-    for (Value w_read : writer_op.getOriginalReadMemrefs()) {
-      if (w_read == intermediate) {
-        continue;
-      }
-      for (Value r_write : reader_op.getOriginalWriteMemrefs()) {
-        if (r_write == intermediate) {
-          continue;
-        }
-        if (w_read == r_write) {
-          llvm::errs() << "  canFuse: cyclic dependency\n";
-          return false;
-        }
-      }
-    }
-
-    return true;
-  }
-
-  // Extracts the outermost chain of perfectly nested affine.for loops
-  // from a task body.
-  SmallVector<affine::AffineForOp>
-  extractOutermostLoopNest(taskflow::TaskflowTaskOp task_op) {
-    SmallVector<affine::AffineForOp> loops;
-    Block &body = task_op.getBody().front();
-
-    // Finds the single outermost affine.for in the task body.
-    affine::AffineForOp outermost = nullptr;
-    for (Operation &op : body) {
-      if (auto for_op = dyn_cast<affine::AffineForOp>(op)) {
-        if (outermost) {
-          return {}; // Multiple top-level loops: bail.
-        }
-        outermost = for_op;
-      }
-    }
-    if (!outermost) {
-      return {};
-    }
-
-    // Walks the perfectly nested chain.
-    auto current = outermost;
-    while (current) {
-      loops.push_back(current);
-      // Checks for a single nested affine.for.
-      affine::AffineForOp nested = nullptr;
-      for (Operation &op : current.getBody()->getOperations()) {
-        if (auto for_op = dyn_cast<affine::AffineForOp>(op)) {
-          if (nested) {
-            nested = nullptr;
-            break;
-          } // Non-perfect: stop.
-          nested = for_op;
-        }
-      }
-      current = nested;
-    }
-    return loops;
-  }
-
-  // Checks if two loop nests have compatible bounds.
-  bool areLoopBoundsCompatible(SmallVector<affine::AffineForOp> &writer_loops,
-                               SmallVector<affine::AffineForOp> &reader_loops) {
-    if (writer_loops.size() != reader_loops.size()) {
-      return false;
-    }
-    for (size_t i = 0; i < writer_loops.size(); ++i) {
-      if (!writer_loops[i].hasConstantBounds() ||
-          !reader_loops[i].hasConstantBounds()) {
-        return false;
-      }
-      if (writer_loops[i].getConstantLowerBound() !=
-              reader_loops[i].getConstantLowerBound() ||
-          writer_loops[i].getConstantUpperBound() !=
-              reader_loops[i].getConstantUpperBound() ||
-          writer_loops[i].getStepAsInt() != reader_loops[i].getStepAsInt()) {
+    for (auto [w_opd, r_opd] :
+         llvm::zip(store_op.getMapOperands(), load_op.getMapOperands())) {
+      if (!are_equivalent_coords(w_opd, r_opd)) {
         return false;
       }
     }
-    return true;
+  }
+  return true;
+}
+
+// Verifies all block-level and intra-loop legality conditions for fusing
+// `writer_op` into `reader_op` at `reader_op`'s position.
+static bool canFuseStreamingPair(TaskflowTaskOp writer_op,
+                                 TaskflowTaskOp reader_op,
+                                 Value &intermediate) {
+  if (!writer_op || !reader_op || writer_op == reader_op ||
+      writer_op->getBlock() != reader_op->getBlock() ||
+      !writer_op->isBeforeInBlock(reader_op) ||
+      !writer_op.getResults().empty() ||
+      hasOpaqueTaskBodyEffects(writer_op) ||
+      hasOpaqueTaskBodyEffects(reader_op)) {
+    return false;
   }
 
-  // Finds the intermediate memref (original alloc) between writer and
-  // reader. Uses original_write/read_memrefs since the IR passes SSA results
-  // (not raw allocs) as read_memrefs.
-  Value findIntermediateMemref(TaskInfo *writer, TaskInfo *reader) {
-    auto writer_op = writer->task_op;
-    auto reader_op = reader->task_op;
-    for (Value orig_write : writer_op.getOriginalWriteMemrefs()) {
-      for (Value orig_read : reader_op.getOriginalReadMemrefs()) {
-        if (orig_write == orig_read) {
-          return orig_write;
-        }
+  intermediate = findUniqueIntermediateMemref(writer_op, reader_op);
+  if (!intermediate ||
+      !isa_and_nonnull<memref::AllocOp, memref::AllocaOp>(
+          intermediate.getDefiningOp())) {
+    return false;
+  }
+
+  auto writer_loops = extractTaskLoopChain(writer_op);
+  auto reader_loops = extractTaskLoopChain(reader_op);
+  if (!areLoopBoundsCompatible(writer_loops, reader_loops)) {
+    return false;
+  }
+
+  for (Operation *user : intermediate.getUsers()) {
+    if (user != writer_op.getOperation() && user != reader_op.getOperation()) {
+      return false;
+    }
+  }
+
+  for (Value w_out : writer_op.getOutputs()) {
+    for (Value r_out : reader_op.getOutputs()) {
+      if (mayAliasMemRef(w_out, r_out)) {
+        return false;
       }
     }
-    return nullptr;
   }
 
-  // Calculates the fusion benefit score for greedy selection.
-  int calculateFusionBenefit(TaskInfo *writer, TaskInfo *reader) {
-    int benefit = 0;
-
-    // Base benefit: eliminates one memref allocation.
-    benefit += 100;
-
-    // Bonus for element-wise operations (same loop bounds, same memref
-    // shape).
-    if (writer->write_memrefs.size() == 1 && reader->read_memrefs.size() == 1) {
-      benefit += 50;
+  SmallVector<Value> writer_reads = writer_op.getReadMemRefs();
+  for (Value w_read : writer_reads) {
+    for (Value r_out : reader_op.getOutputs()) {
+      if (w_read != intermediate && mayAliasMemRef(w_read, r_out)) {
+        return false;
+      }
     }
-
-    return benefit;
   }
 
-  DenseMap<Operation *, TaskInfo> &task_map;
-};
+  // Since the fused task is inserted at `reader_op`, no intervening op (or
+  // nested region) between `writer_op` and `reader_op` may access/alias
+  // `writer_op`'s outputs, mutate/alias any buffer read by `writer_op`, or
+  // perform opaque memory effects.
+  SmallVector<Value> writer_outs(writer_op.getOutputs().begin(),
+                                 writer_op.getOutputs().end());
+  auto aliases_any = [](Value value, ArrayRef<Value> list) {
+    return isa<BaseMemRefType>(value.getType()) &&
+           llvm::any_of(list, [&](Value item) { return mayAliasMemRef(value,
+               item); });
+  };
+  for (Operation *op = writer_op->getNextNode();
+       op && op != reader_op.getOperation(); op = op->getNextNode()) {
+    bool hazard = false;
+    op->walk([&](Operation *nested) {
+      if (auto mid_task = dyn_cast<TaskflowTaskOp>(nested)) {
+        if (hasOpaqueTaskBodyEffects(mid_task)) {
+          hazard = true;
+          return WalkResult::interrupt();
+        }
+        for (Value mid_out : mid_task.getOutputs()) {
+          if (aliases_any(mid_out, writer_reads) ||
+              aliases_any(mid_out, writer_outs)) {
+            hazard = true;
+            return WalkResult::interrupt();
+          }
+        }
+        for (Value mid_in : mid_task.getInputs()) {
+          if (aliases_any(mid_in, writer_outs)) {
+            hazard = true;
+            return WalkResult::interrupt();
+          }
+        }
+        return WalkResult::advance();
+      }
+      if (nested->getParentOfType<TaskflowTaskOp>()) {
+        return WalkResult::advance();
+      }
+      if (hasUnscopedMemoryEffects(nested)) {
+        hazard = true;
+        return WalkResult::interrupt();
+      }
+      for (Value operand : nested->getOperands()) {
+        if (aliases_any(operand, writer_outs)) {
+          hazard = true;
+          return WalkResult::interrupt();
+        }
+        if (!isPure(nested) && aliases_any(operand, writer_reads)) {
+          hazard = true;
+          return WalkResult::interrupt();
+        }
+      }
+      return WalkResult::advance();
+    });
+    if (hazard) {
+      return false;
+    }
+  }
+
+  return canStreamIntermediateInRegisters(writer_op, reader_op, writer_loops,
+                                          reader_loops, intermediate);
+}
 
 //===----------------------------------------------------------------------===//
-// Task Fuser - Performs the actual fusion transformation
+// Streaming loop-nest fusion transformation
 //===----------------------------------------------------------------------===//
 
-// Fuses two tasks connected by a memory dependency into a single task.
-class TaskFuser {
-public:
-  TaskFuser(func::FuncOp func) : function(func) {}
+// Fuses `writer_op` into `reader_op` across `intermediate`:
+//   Before:
+//     taskflow.task @T0 ins(%A) outs(%tmp, %side) {
+//       affine.for %i = 0 to N { store %v, %tmp[%i]; store %s, %side[%i] }
+//     }
+//     taskflow.task @T1 ins(%tmp) outs(%out) {
+//       affine.for %i = 0 to N { %x = load %tmp[%i]; store f(%x), %out[%i] }
+//     }
+//   After:
+//     taskflow.task @T0_T1_fused ins(%A) outs(%out, %side) {
+//       affine.for %i = 0 to N { store %s, %side[%i]; store f(%v), %out[%i] }
+//     }
+static bool fuseStreamingPair(const FusionCandidate &cand) {
+  TaskflowTaskOp writer_op = cand.writer;
+  TaskflowTaskOp reader_op = cand.reader;
+  Value intermediate = cand.intermediate;
 
-  // Performs fusion of a candidate pair. Returns true if fusion succeeded.
-  bool performFusion(FusionCandidate &candidate) {
-    auto writer_op = candidate.memory_writer->task_op;
-    auto reader_op = candidate.memory_reader->task_op;
-    Value intermediate = candidate.intermediate_memref;
-
-    llvm::errs() << "  Fusing writer: " << writer_op.getTaskName()
-                 << " + reader: " << reader_op.getTaskName() << "\n";
-
-    // Step 1: Builds merged operand lists.
-    SmallVector<Value> fused_read_memrefs;
-    SmallVector<Value> fused_write_memrefs;
-    SmallVector<Value> fused_value_inputs;
-    SmallVector<Value> fused_original_read_memrefs;
-    SmallVector<Value> fused_original_write_memrefs;
-
-    buildMergedOperands(writer_op, reader_op, intermediate, fused_read_memrefs,
-                        fused_write_memrefs, fused_value_inputs,
-                        fused_original_read_memrefs,
-                        fused_original_write_memrefs);
-
-    // Step 2: Builds the result types (same as reader's outputs).
-    // Writer's value_outputs are not included because canFuse rejects
-    // writers with value_outputs.
-    SmallVector<Type> read_output_types;
-    SmallVector<Type> write_output_types;
-    SmallVector<Type> value_output_types;
-    // read_outputs corresponds to fused_reads (passthrough for WAR tracking).
-    for (Value v : fused_read_memrefs) {
-      read_output_types.push_back(v.getType());
+  SmallVector<Value> fused_inputs, fused_writes;
+  llvm::SmallDenseMap<Value, unsigned> in_idx, out_idx;
+  auto add_unique = [](Value value, SmallVectorImpl<Value> &vec,
+                       llvm::SmallDenseMap<Value, unsigned> &idx_map) {
+    if (!idx_map.count(value)) {
+      idx_map[value] = vec.size();
+      vec.push_back(value);
     }
-    for (Value v : reader_op.getDoneWrites()) {
-      write_output_types.push_back(v.getType());
+  };
+
+  for (Value value : writer_op.getReadMemRefs()) {
+    if (value != intermediate) {
+      add_unique(value, fused_inputs, in_idx);
     }
-    for (Value v : reader_op.getValueOutputs()) {
-      value_output_types.push_back(v.getType());
+  }
+  for (Value value : reader_op.getReadMemRefs()) {
+    if (value != intermediate) {
+      add_unique(value, fused_inputs, in_idx);
     }
+  }
+  for (Value value : writer_op.getNonMemRefInputs()) {
+    add_unique(value, fused_inputs, in_idx);
+  }
+  for (Value value : reader_op.getNonMemRefInputs()) {
+    add_unique(value, fused_inputs, in_idx);
+  }
 
-    // Step 3: Creates the fused task.
-    OpBuilder builder(reader_op);
-    std::string fused_name =
-        (writer_op.getTaskName() + "_" + reader_op.getTaskName() + "_fused")
-            .str();
+  for (Value value : reader_op.getOutputs()) {
+    if (value != intermediate) {
+      add_unique(value, fused_writes, out_idx);
+    }
+  }
+  for (Value value : writer_op.getOutputs()) {
+    if (value != intermediate) {
+      add_unique(value, fused_writes, out_idx);
+    }
+  }
 
-    auto fused_task = builder.create<taskflow::TaskflowTaskOp>(
-        writer_op.getLoc(), read_output_types, write_output_types,
-        value_output_types, fused_read_memrefs, fused_write_memrefs,
-        fused_value_inputs, fused_name, fused_original_read_memrefs,
-        fused_original_write_memrefs);
+  SmallVector<Type> result_types(reader_op.getResultTypes().begin(),
+                                 reader_op.getResultTypes().end());
+  OpBuilder builder(reader_op);
+  std::string fused_name =
+      (writer_op.getTaskName() + "_" + reader_op.getTaskName() + "_fused")
+          .str();
+  auto fused_task = builder.create<TaskflowTaskOp>(
+      writer_op.getLoc(), result_types, fused_inputs, fused_writes, fused_name);
 
-    // Step 4: Builds fused task body by merging loop nests.
-    if (!buildFusedBody(fused_task, writer_op, reader_op, intermediate,
-                        fused_read_memrefs, fused_write_memrefs,
-                        fused_value_inputs)) {
+  Block *fused_block = new Block();
+  fused_task.getBody().push_back(fused_block);
+  for (Value value : fused_inputs) {
+    fused_block->addArgument(value.getType(), value.getLoc());
+  }
+  for (Value value : fused_writes) {
+    fused_block->addArgument(value.getType(), value.getLoc());
+  }
+  unsigned num_fused_ins = fused_inputs.size();
+
+  auto map_block_args = [&](TaskflowTaskOp task_op, IRMapping &mapping) {
+    Block &orig_body = task_op.getBody().front();
+    auto ins = task_op.getInputs();
+    auto outs = task_op.getOutputs();
+    for (unsigned i = 0; i < ins.size(); ++i) {
+      if (ins[i] != intermediate) {
+        mapping.map(orig_body.getArgument(i),
+                    fused_block->getArgument(in_idx[ins[i]]));
+      }
+    }
+    for (unsigned i = 0; i < outs.size(); ++i) {
+      if (outs[i] != intermediate) {
+        mapping.map(orig_body.getArgument(ins.size() + i),
+                    fused_block->getArgument(num_fused_ins + out_idx[outs[i]]));
+      }
+    }
+  };
+
+  IRMapping writer_mapping, reader_mapping;
+  map_block_args(writer_op, writer_mapping);
+  map_block_args(reader_op, reader_mapping);
+
+  Block &writer_body = writer_op.getBody().front();
+  Block &reader_body = reader_op.getBody().front();
+  auto writer_orig_loops = extractTaskLoopChain(writer_op);
+  auto reader_loops = extractTaskLoopChain(reader_op);
+  if (writer_orig_loops.empty() || reader_loops.empty()) {
+    fused_task.erase();
+    return false;
+  }
+
+  OpBuilder body_builder(fused_block, fused_block->end());
+  for (Operation &op : writer_body) {
+    if (!isa<affine::AffineForOp>(op) &&
+        !op.hasTrait<OpTrait::IsTerminator>()) {
+      body_builder.clone(op, writer_mapping);
+    }
+  }
+  for (Operation &op : reader_body) {
+    if (!isa<affine::AffineForOp>(op) &&
+        !op.hasTrait<OpTrait::IsTerminator>()) {
+      body_builder.clone(op, reader_mapping);
+    }
+  }
+
+  auto cloned_writer_outer = cast<affine::AffineForOp>(
+      body_builder.clone(*writer_orig_loops.front(), writer_mapping));
+  auto cloned_writer_loops = collectNestedLoopChain(cloned_writer_outer);
+  if (cloned_writer_loops.size() != reader_loops.size()) {
+    fused_task.erase();
+    return false;
+  }
+  for (size_t i = 0; i < reader_loops.size(); ++i) {
+    reader_mapping.map(reader_loops[i].getInductionVar(),
+                       cloned_writer_loops[i].getInductionVar());
+  }
+
+  // Locate the single `affine.store` writing to `writer_op`'s unmapped
+  // intermediate block argument inside the cloned innermost writer loop.
+  Block *innermost_writer_body = cloned_writer_loops.back().getBody();
+  Value forwarded_val = nullptr;
+  Operation *intermediate_store = nullptr;
+  for (Operation &op : innermost_writer_body->getOperations()) {
+    auto store_op = dyn_cast<affine::AffineStoreOp>(op);
+    if (!store_op) {
+      continue;
+    }
+    auto block_arg = dyn_cast<BlockArgument>(store_op.getMemRef());
+    if (!block_arg || block_arg.getOwner() != &writer_body ||
+        writer_op->getOperand(block_arg.getArgNumber()) != intermediate) {
+      continue;
+    }
+    if (intermediate_store) {
       fused_task.erase();
       return false;
     }
-
-    // Step 5: Replaces uses and cleans up.
-    replaceUsesAndCleanup(writer_op, reader_op, fused_task, intermediate);
-
-    llvm::errs() << "  Fusion succeeded: " << fused_name << "\n";
-    return true;
+    forwarded_val = store_op.getValueToStore();
+    intermediate_store = &op;
+  }
+  if (!forwarded_val) {
+    fused_task.erase();
+    return false;
   }
 
-private:
-  // Builds merged operand lists for the fused task.
-  // The intermediate is the original alloc value. We must use
-  // original_read/write_memrefs to identify which operands to exclude
-  // from the reader (since reader's read_memrefs contain SSA results).
-  void buildMergedOperands(taskflow::TaskflowTaskOp writer_op,
-                           taskflow::TaskflowTaskOp reader_op,
-                           Value intermediate, SmallVector<Value> &fused_reads,
-                           SmallVector<Value> &fused_writes,
-                           SmallVector<Value> &fused_values,
-                           SmallVector<Value> &fused_orig_reads,
-                           SmallVector<Value> &fused_orig_writes) {
-
-    // read_memrefs = writer.reads ∪ reader.reads - intermediate
-    DenseSet<Value> seen;
-    auto writer_reads = writer_op.getWillReads();
-    auto writer_orig_reads = writer_op.getOriginalReadMemrefs();
-    for (unsigned i = 0; i < writer_reads.size(); ++i) {
-      Value orig = (i < writer_orig_reads.size()) ? writer_orig_reads[i]
-                                                  : writer_reads[i];
-      if (orig != intermediate && seen.insert(writer_reads[i]).second) {
-        fused_reads.push_back(writer_reads[i]);
-      }
+  OpBuilder inner_builder(innermost_writer_body,
+                          innermost_writer_body->getTerminator()->getIterator());
+  for (Operation &op : reader_loops.back().getBody()->getOperations()) {
+    if (op.hasTrait<OpTrait::IsTerminator>()) {
+      continue;
     }
-
-    auto reader_reads = reader_op.getWillReads();
-    auto reader_orig_reads = reader_op.getOriginalReadMemrefs();
-    for (unsigned i = 0; i < reader_reads.size(); ++i) {
-      Value orig = (i < reader_orig_reads.size()) ? reader_orig_reads[i]
-                                                  : reader_reads[i];
-      if (orig != intermediate && seen.insert(reader_reads[i]).second) {
-        fused_reads.push_back(reader_reads[i]);
-      }
-    }
-
-    // write_memrefs = reader.writes ∪ (writer.writes - intermediate)
-    seen.clear();
-    auto reader_writes = reader_op.getWillWrites();
-    auto reader_orig_writes = reader_op.getOriginalWriteMemrefs();
-    for (unsigned i = 0; i < reader_writes.size(); ++i) {
-      Value orig = (i < reader_orig_writes.size()) ? reader_orig_writes[i]
-                                                   : reader_writes[i];
-      if (orig != intermediate && seen.insert(reader_writes[i]).second) {
-        fused_writes.push_back(reader_writes[i]);
-      }
-    }
-
-    auto writer_writes = writer_op.getWillWrites();
-    auto writer_orig_writes = writer_op.getOriginalWriteMemrefs();
-    for (unsigned i = 0; i < writer_writes.size(); ++i) {
-      Value orig = (i < writer_orig_writes.size()) ? writer_orig_writes[i]
-                                                   : writer_writes[i];
-      if (orig != intermediate && seen.insert(writer_writes[i]).second) {
-        fused_writes.push_back(writer_writes[i]);
-      }
-    }
-
-    // value_inputs = writer.values ∪ reader.values
-    for (Value v : writer_op.getValueInputs()) {
-      fused_values.push_back(v);
-    }
-    for (Value v : reader_op.getValueInputs()) {
-      fused_values.push_back(v);
-    }
-
-    // original_read/write_memrefs: same merge rules (using originals
-    // directly).
-    seen.clear();
-    for (Value v : writer_op.getOriginalReadMemrefs()) {
-      if (v != intermediate && seen.insert(v).second) {
-        fused_orig_reads.push_back(v);
-      }
-    }
-    for (Value v : reader_op.getOriginalReadMemrefs()) {
-      if (v != intermediate && seen.insert(v).second) {
-        fused_orig_reads.push_back(v);
-      }
-    }
-
-    seen.clear();
-    for (Value v : reader_op.getOriginalWriteMemrefs()) {
-      if (v != intermediate && seen.insert(v).second) {
-        fused_orig_writes.push_back(v);
-      }
-    }
-    for (Value v : writer_op.getOriginalWriteMemrefs()) {
-      if (v != intermediate && seen.insert(v).second) {
-        fused_orig_writes.push_back(v);
-      }
-    }
-  }
-
-  // Builds the fused task body by merging writer and reader loop nests.
-  // Returns false if fusion fails (e.g., unexpected IR structure).
-  bool buildFusedBody(taskflow::TaskflowTaskOp fused_task,
-                      taskflow::TaskflowTaskOp writer_op,
-                      taskflow::TaskflowTaskOp reader_op, Value intermediate,
-                      ArrayRef<Value> fused_reads, ArrayRef<Value> fused_writes,
-                      ArrayRef<Value> fused_values) {
-
-    // Creates the entry block with all operands as block arguments.
-    Block *fused_block = new Block();
-    fused_task.getBody().push_back(fused_block);
-
-    // Block args: read_memrefs, write_memrefs, value_inputs.
-    for (Value v : fused_reads) {
-      fused_block->addArgument(v.getType(), v.getLoc());
-    }
-    for (Value v : fused_writes) {
-      fused_block->addArgument(v.getType(), v.getLoc());
-    }
-    for (Value v : fused_values) {
-      fused_block->addArgument(v.getType(), v.getLoc());
-    }
-
-    // Builds a mapping from writer/reader block args to fused block args.
-    IRMapping writer_mapping;
-    IRMapping reader_mapping;
-
-    Block &writer_body = writer_op.getBody().front();
-    Block &reader_body = reader_op.getBody().front();
-
-    // Maps writer's block args to fused block args.
-    unsigned fused_arg_idx = 0;
-    mapBlockArgs(writer_op, writer_body, fused_block, fused_arg_idx,
-                 writer_mapping, intermediate, fused_reads, fused_writes,
-                 fused_values);
-
-    // Maps reader's block args to fused block args.
-    mapBlockArgs(reader_op, reader_body, fused_block, fused_arg_idx,
-                 reader_mapping, intermediate, fused_reads, fused_writes,
-                 fused_values);
-
-    // Clones the writer's loop nest into the fused body.
-    OpBuilder body_builder(fused_block, fused_block->end());
-
-    // Finds the writer's outermost affine.for.
-    affine::AffineForOp writer_outer_loop = nullptr;
-    for (Operation &op : writer_body) {
-      if (auto for_op = dyn_cast<affine::AffineForOp>(op)) {
-        writer_outer_loop = for_op;
-        break;
-      }
-    }
-    if (!writer_outer_loop) {
-      return false;
-    }
-
-    // Finds the reader's outermost affine.for.
-    affine::AffineForOp reader_outer_loop = nullptr;
-    for (Operation &op : reader_body) {
-      if (auto for_op = dyn_cast<affine::AffineForOp>(op)) {
-        reader_outer_loop = for_op;
-        break;
-      }
-    }
-    if (!reader_outer_loop) {
-      return false;
-    }
-
-    // Clones the writer's entire loop nest.
-    Operation *cloned_writer =
-        body_builder.clone(*writer_outer_loop, writer_mapping);
-    auto cloned_writer_loop = cast<affine::AffineForOp>(cloned_writer);
-
-    // Finds the innermost loop body in the cloned writer nest.
-    affine::AffineForOp innermost_writer = cloned_writer_loop;
-    while (true) {
-      affine::AffineForOp nested = nullptr;
-      for (Operation &op : innermost_writer.getBody()->getOperations()) {
-        if (auto for_op = dyn_cast<affine::AffineForOp>(op)) {
-          nested = for_op;
-          break;
+    if (auto load_op = dyn_cast<affine::AffineLoadOp>(op)) {
+      if (auto block_arg = dyn_cast<BlockArgument>(load_op.getMemRef())) {
+        if (block_arg.getOwner() == &reader_body &&
+            reader_op->getOperand(block_arg.getArgNumber()) == intermediate) {
+          reader_mapping.map(load_op.getResult(), forwarded_val);
+          continue;
         }
       }
-      if (!nested) {
-        break;
-      }
-      innermost_writer = nested;
     }
+    inner_builder.clone(op, reader_mapping);
+  }
+  intermediate_store->erase();
 
-    // Maps reader's loop induction variables to writer's (cloned) loop IVs.
-    // This is valid because we verified bounds compatibility in canFuse.
-    {
-      auto writer_loops_chain = getLoopChain(cloned_writer_loop);
-      auto reader_loops_chain = getLoopChain(reader_outer_loop);
-      for (size_t i = 0;
-           i < writer_loops_chain.size() && i < reader_loops_chain.size();
-           ++i) {
-        reader_mapping.map(reader_loops_chain[i].getInductionVar(),
-                           writer_loops_chain[i].getInductionVar());
-      }
-    }
+  SmallVector<Value> yield_values;
+  auto reader_yield = cast<TaskflowYieldOp>(reader_body.getTerminator());
+  for (Value value : reader_yield.getResults()) {
+    yield_values.push_back(reader_mapping.lookupOrDefault(value));
+  }
+  body_builder.create<TaskflowYieldOp>(reader_op.getLoc(), yield_values);
 
-    // In the innermost writer loop body, finds affine.store to intermediate.
-    // Maps: for each store to intermediate, the stored value becomes the
-    // replacement for the corresponding load in the reader.
-    // For now, handle the common case: single store to intermediate.
-    Value store_value = nullptr;
-    Operation *store_to_intermediate = nullptr;
-    for (Operation &op : innermost_writer.getBody()->getOperations()) {
-      if (auto store_op = dyn_cast<affine::AffineStoreOp>(op)) {
-        // Checks if this store writes to the intermediate memref's
-        // block arg (mapped from the writer's original arg).
-        // The stored-to memref is the writer's block arg for the
-        // intermediate.
-        store_value = store_op.getValueToStore();
-        store_to_intermediate = &op;
-      }
-    }
-
-    if (!store_value) {
-      llvm::errs() << "  No store to intermediate found in writer\n";
-      return false;
-    }
-
-    // Now clones reader's innermost loop body ops into the writer's
-    // innermost loop. For affine.load from intermediate, replaces with
-    // the store_value (SSA direct connection).
-    affine::AffineForOp reader_innermost = reader_outer_loop;
-    while (true) {
-      affine::AffineForOp nested = nullptr;
-      for (Operation &op : reader_innermost.getBody()->getOperations()) {
-        if (auto for_op = dyn_cast<affine::AffineForOp>(op)) {
-          nested = for_op;
-          break;
+  // Safety net: abort if any cloned op or yield operand still references a
+  // value inside the original `writer_op` or `reader_op` regions.
+  bool has_dangling_source_use = false;
+  fused_block->walk([&](Operation *nested_op) {
+    for (Value operand : nested_op->getOperands()) {
+      if (auto block_arg = dyn_cast<BlockArgument>(operand)) {
+        Operation *parent = block_arg.getOwner()->getParentOp();
+        if (parent &&
+            (writer_op->isAncestor(parent) || reader_op->isAncestor(parent))) {
+          has_dangling_source_use = true;
+        }
+      } else if (Operation *def_op = operand.getDefiningOp()) {
+        if (writer_op->isProperAncestor(def_op) ||
+            reader_op->isProperAncestor(def_op)) {
+          has_dangling_source_use = true;
         }
       }
-      if (!nested) {
-        break;
-      }
-      reader_innermost = nested;
     }
-
-    // Inserts reader's ops before the yield (or end) of the writer's
-    // innermost loop body.
-    OpBuilder inner_builder(innermost_writer.getBody(),
-                            innermost_writer.getBody()->end());
-    // Positions before the affine.yield terminator if it exists.
-    if (!innermost_writer.getBody()->empty()) {
-      Operation *terminator = innermost_writer.getBody()->getTerminator();
-      if (terminator) {
-        inner_builder.setInsertionPoint(terminator);
-      }
-    }
-
-    for (Operation &op : reader_innermost.getBody()->getOperations()) {
-      if (op.hasTrait<OpTrait::IsTerminator>()) {
-        continue;
-      }
-
-      if (auto load_op = dyn_cast<affine::AffineLoadOp>(op)) {
-        // Checks if this load reads from the intermediate memref.
-        // The reader's block arg corresponding to the intermediate.
-        Value load_memref = load_op.getMemRef();
-        bool is_intermediate_load = false;
-
-        // Checks if this memref is a block arg that maps to intermediate.
-        // Uses original_read/write_memrefs since reader's read_memrefs
-        // contain SSA results, not the raw alloc.
-        if (auto block_arg = dyn_cast<BlockArgument>(load_memref)) {
-          unsigned arg_num = block_arg.getArgNumber();
-          unsigned total_reads = reader_op.getWillReads().size();
-          unsigned total_writes = reader_op.getWillWrites().size();
-
-          if (arg_num < total_reads) {
-            // Use original_read_memrefs to check against intermediate.
-            Value orig_memref = reader_op.getOriginalReadMemrefs()[arg_num];
-            if (orig_memref == intermediate)
-              is_intermediate_load = true;
-          } else if (arg_num < total_reads + total_writes) {
-            Value orig_memref =
-                reader_op.getOriginalWriteMemrefs()[arg_num - total_reads];
-            if (orig_memref == intermediate)
-              is_intermediate_load = true;
-          }
-        }
-
-        if (is_intermediate_load) {
-          // Replaces this load with the store_value (SSA streaming).
-          reader_mapping.map(load_op.getResult(), store_value);
-          continue; // Don't clone the load.
-        }
-      }
-
-      // Clones the op with the reader mapping.
-      inner_builder.clone(op, reader_mapping);
-    }
-
-    // Removes the store to intermediate (no longer needed).
-    if (store_to_intermediate) {
-      store_to_intermediate->erase();
-    }
-
-    // Step 5: Creates the yield for the fused task.
-    // Yields the reader's output memrefs.
-    // Remove any existing terminator (if the block already has one).
-    if (fused_block->mightHaveTerminator()) {
-      if (auto *yield_point = fused_block->getTerminator()) {
-        yield_point->erase();
-      }
-    }
-
-    OpBuilder yield_builder(fused_block, fused_block->end());
-    SmallVector<Value> yield_reads;
-    SmallVector<Value> yield_writes;
-    SmallVector<Value> yield_values;
-
-    // Finds the yield in the reader's original body for reference.
-    auto reader_yield =
-        cast<taskflow::TaskflowYieldOp>(reader_body.getTerminator());
-
-    // Read yield outputs: passthrough the fused block's read_memref args.
-    // These correspond to fused_reads (writer reads + reader reads -
-    // intermediate).
-    for (unsigned i = 0; i < fused_reads.size(); ++i) {
-      yield_reads.push_back(fused_block->getArgument(i));
-    }
-
-    // Maps reader yield's memory results to fused block args.
-    for (Value v : reader_yield.getDoneWrites()) {
-      if (reader_mapping.contains(v)) {
-        yield_writes.push_back(reader_mapping.lookup(v));
-      } else {
-        yield_writes.push_back(v);
-      }
-    }
-    for (Value v : reader_yield.getValueResults()) {
-      if (reader_mapping.contains(v)) {
-        yield_values.push_back(reader_mapping.lookup(v));
-      } else {
-        yield_values.push_back(v);
-      }
-    }
-
-    yield_builder.create<taskflow::TaskflowYieldOp>(
-        reader_op.getLoc(), yield_reads, yield_writes, yield_values);
-
-    return true;
+  });
+  if (has_dangling_source_use) {
+    fused_task.erase();
+    return false;
   }
 
-  // Maps a task's block args to the corresponding fused block args.
-  void mapBlockArgs(taskflow::TaskflowTaskOp task_op, Block &original_body,
-                    Block *fused_block, unsigned &fused_arg_idx,
-                    IRMapping &mapping, Value intermediate,
-                    ArrayRef<Value> fused_reads, ArrayRef<Value> fused_writes,
-                    ArrayRef<Value> fused_values) {
-
-    unsigned orig_arg_idx = 0;
-    unsigned num_reads = task_op.getWillReads().size();
-    unsigned num_writes = task_op.getWillWrites().size();
-    unsigned num_values = task_op.getValueInputs().size();
-
-    // Maps read_memrefs block args.
-    // Uses original_read_memrefs to identify intermediate (since reader's
-    // read_memrefs contain SSA results, not raw allocs).
-    auto orig_reads = task_op.getOriginalReadMemrefs();
-    for (unsigned i = 0; i < num_reads; ++i) {
-      Value orig_memref = (i < orig_reads.size())
-                              ? orig_reads[i]
-                              : task_op.getWillReads()[i];
-      if (orig_memref == intermediate) {
-        // Intermediate memref — no corresponding fused arg. Skip.
-        orig_arg_idx++;
-        continue;
-      }
-      // Finds the fused block arg for this outer memref.
-      Value outer_memref = task_op.getWillReads()[i];
-      int fused_idx = findInFusedArgs(outer_memref, fused_reads, fused_writes,
-                                      fused_values);
-      if (fused_idx >= 0) {
-        mapping.map(original_body.getArgument(orig_arg_idx),
-                    fused_block->getArgument(fused_idx));
-      }
-      orig_arg_idx++;
-    }
-
-    // Maps write_memrefs block args.
-    auto orig_writes = task_op.getOriginalWriteMemrefs();
-    for (unsigned i = 0; i < num_writes; ++i) {
-      Value orig_memref = (i < orig_writes.size())
-                              ? orig_writes[i]
-                              : task_op.getWillWrites()[i];
-      if (orig_memref == intermediate) {
-        orig_arg_idx++;
-        continue;
-      }
-      Value outer_memref = task_op.getWillWrites()[i];
-      int fused_idx = findInFusedArgs(outer_memref, fused_reads, fused_writes,
-                                      fused_values);
-      if (fused_idx >= 0) {
-        mapping.map(original_body.getArgument(orig_arg_idx),
-                    fused_block->getArgument(fused_idx));
-      }
-      orig_arg_idx++;
-    }
-
-    // Maps value_inputs block args.
-    for (unsigned i = 0; i < num_values; ++i) {
-      Value outer_value = task_op.getValueInputs()[i];
-      int fused_idx =
-          findInFusedArgs(outer_value, fused_reads, fused_writes, fused_values);
-      if (fused_idx >= 0) {
-        mapping.map(original_body.getArgument(orig_arg_idx),
-                    fused_block->getArgument(fused_idx));
-      }
-      orig_arg_idx++;
-    }
+  for (auto [old_res, new_res] :
+       llvm::zip(reader_op.getResults(), fused_task.getResults())) {
+    old_res.replaceAllUsesWith(new_res);
+  }
+  reader_op.erase();
+  writer_op.erase();
+  if (Operation *def_op = intermediate.getDefiningOp();
+      isa_and_nonnull<memref::AllocOp, memref::AllocaOp>(def_op) &&
+      intermediate.use_empty()) {
+    def_op->erase();
   }
 
-  // Finds the index of an outer value in the fused block's argument list.
-  // Returns -1 if not found.
-  int findInFusedArgs(Value outer_val, ArrayRef<Value> fused_reads,
-                      ArrayRef<Value> fused_writes,
-                      ArrayRef<Value> fused_values) {
-    unsigned idx = 0;
-    for (Value v : fused_reads) {
-      if (v == outer_val) {
-        return idx;
-      }
-      idx++;
-    }
-    for (Value v : fused_writes) {
-      if (v == outer_val) {
-        return idx;
-      }
-      idx++;
-    }
-    for (Value v : fused_values) {
-      if (v == outer_val) {
-        return idx;
-      }
-      idx++;
-    }
-    return -1;
-  }
-
-  // Gets the chain of nested affine.for ops starting from the outermost.
-  SmallVector<affine::AffineForOp> getLoopChain(affine::AffineForOp outermost) {
-    SmallVector<affine::AffineForOp> chain;
-    auto current = outermost;
-    while (current) {
-      chain.push_back(current);
-      affine::AffineForOp nested = nullptr;
-      for (Operation &op : current.getBody()->getOperations()) {
-        if (auto for_op = dyn_cast<affine::AffineForOp>(op)) {
-          nested = for_op;
-          break;
-        }
-      }
-      current = nested;
-    }
-    return chain;
-  }
-
-  // Replaces uses of original tasks' results with fused task results
-  // and erases original ops.
-  void replaceUsesAndCleanup(taskflow::TaskflowTaskOp writer_op,
-                             taskflow::TaskflowTaskOp reader_op,
-                             taskflow::TaskflowTaskOp fused_task,
-                             Value intermediate) {
-
-    // Helper: finds the index of an outer memref in fused_reads.
-    auto findInFusedReads = [&](Value outer_memref) -> int {
-      for (unsigned i = 0; i < fused_task.getWillReads().size(); ++i) {
-        if (fused_task.getWillReads()[i] == outer_memref)
-          return i;
-      }
-      return -1;
-    };
-
-    // Replaces writer's read_outputs: map each to the fused task's
-    // corresponding read_output by finding the writer's read_memref
-    // in the fused task's read_memrefs.
-    for (unsigned i = 0; i < writer_op.getDoneReads().size(); ++i) {
-      Value writer_read_input = writer_op.getWillReads()[i];
-      int fused_idx = findInFusedReads(writer_read_input);
-      if (fused_idx >= 0) {
-        writer_op.getDoneReads()[i].replaceAllUsesWith(
-            fused_task.getDoneReads()[fused_idx]);
-      }
-    }
-
-    // Replaces reader's read_outputs: skip intermediate, map others.
-    for (unsigned i = 0; i < reader_op.getDoneReads().size(); ++i) {
-      Value orig = (i < reader_op.getOriginalReadMemrefs().size())
-                       ? reader_op.getOriginalReadMemrefs()[i]
-                       : reader_op.getWillReads()[i];
-      if (orig == intermediate)
-        continue; // Intermediate read_output is dead after fusion.
-      Value reader_read_input = reader_op.getWillReads()[i];
-      int fused_idx = findInFusedReads(reader_read_input);
-      if (fused_idx >= 0) {
-        reader_op.getDoneReads()[i].replaceAllUsesWith(
-            fused_task.getDoneReads()[fused_idx]);
-      }
-    }
-
-    // Replaces reader's write_outputs with fused task's write_outputs.
-    for (unsigned i = 0; i < reader_op.getDoneWrites().size(); ++i) {
-      reader_op.getDoneWrites()[i].replaceAllUsesWith(
-          fused_task.getDoneWrites()[i]);
-    }
-
-    // Replaces reader's value_outputs with fused task's value_outputs.
-    for (unsigned i = 0; i < reader_op.getValueOutputs().size(); ++i) {
-      reader_op.getValueOutputs()[i].replaceAllUsesWith(
-          fused_task.getValueOutputs()[i]);
-    }
-
-    // Erases original tasks (reader first since writer might be used by it
-    // through the intermediate, but we've already replaced all uses).
-    reader_op.erase();
-    writer_op.erase();
-
-    // Erases the intermediate memref allocation if it's now dead.
-    if (auto alloc_op = intermediate.getDefiningOp<memref::AllocOp>()) {
-      if (alloc_op.getResult().use_empty()) {
-        alloc_op.erase();
-      }
-    }
-  }
-
-  func::FuncOp function;
-};
+  LLVM_DEBUG(llvm::dbgs() << "[streaming-fusion] Fused -> " << fused_name
+                          << "\n");
+  return true;
+}
 
 //===----------------------------------------------------------------------===//
-// Memory Access Streaming Fusion Pass
+// Pass definition
 //===----------------------------------------------------------------------===//
 
 struct MemoryAccessStreamingFusionPass
@@ -1022,84 +654,81 @@ struct MemoryAccessStreamingFusionPass
 
   void runOnOperation() override {
     func::FuncOp func = getOperation();
-
-    llvm::errs() << "[MemoryAccessStreamingFusion] Running "
-                    "MemoryAccessStreamingFusion on function: "
-                 << func.getName() << "\n";
-
-    // Iterative fusion: re-analyze after each round to catch chains.
-    // e.g., Task A → Task B → Task C: first round fuses A+B, second round
-    // fuses (A+B)+C.
-    unsigned total_fusions = 0;
     constexpr unsigned kMaxIterations = 100;
 
     for (unsigned iter = 0; iter < kMaxIterations; ++iter) {
-      // Re-builds memory dependency graph from current IR state.
-      DenseMap<Operation *, TaskInfo> task_map;
-      MemoryDependencyAnalysis analysis(func);
-      analysis.analyze(task_map);
+      SmallVector<FusionCandidate> candidates;
 
-      llvm::errs() << "[MemoryAccessStreamingFusion] Iteration " << iter
-                   << ": Found " << task_map.size() << " tasks\n";
+      for (Block &block : func.getBlocks()) {
+        DenseMap<Operation *, SmallVector<TaskflowTaskOp>> readers_by_writer;
+        for (auto [producer, consumer] : collectBlockTaskDependencies(block)) {
+          auto &vec = readers_by_writer[producer.getOperation()];
+          if (!llvm::is_contained(vec, consumer)) {
+            vec.push_back(consumer);
+          }
+        }
 
-      // Identifies fusion candidates.
-      FusionCandidateIdentifier identifier(task_map);
-      auto candidates = identifier.identify();
-
-      llvm::errs() << "[MemoryAccessStreamingFusion] Found "
-                   << candidates.size() << " fusion candidates\n";
+        for (Operation &op : block) {
+          auto writer = dyn_cast<TaskflowTaskOp>(&op);
+          if (!writer) {
+            continue;
+          }
+          auto it = readers_by_writer.find(writer.getOperation());
+          if (it == readers_by_writer.end() || it->second.size() != 1) {
+            continue;
+          }
+          TaskflowTaskOp reader = it->second.front();
+          Value intermediate;
+          if (!canFuseStreamingPair(writer, reader, intermediate)) {
+            continue;
+          }
+          int benefit = 100;
+          if (writer.getOutputs().size() == 1 &&
+              reader.getReadMemRefs().size() == 1) {
+            benefit += 50;
+          }
+          candidates.push_back({writer, reader, intermediate, benefit});
+        }
+      }
 
       if (candidates.empty()) {
         break;
       }
 
-      // Performs greedy fusion for this round.
-      DenseSet<Operation *> fused_tasks;
-      TaskFuser fuser(func);
+      llvm::stable_sort(
+          candidates, [](const FusionCandidate &a, const FusionCandidate &b) {
+            return a.benefit > b.benefit;
+          });
+
+      DenseSet<Operation *> consumed;
       unsigned round_fusions = 0;
-
-      for (auto &candidate : candidates) {
-        Operation *writer_op = candidate.memory_writer->task_op.getOperation();
-        Operation *reader_op = candidate.memory_reader->task_op.getOperation();
-
-        // Skips if either task was already consumed by a previous fusion
-        // in this round.
-        if (fused_tasks.count(writer_op) || fused_tasks.count(reader_op)) {
+      for (FusionCandidate &cand : candidates) {
+        Operation *w_op = cand.writer.getOperation();
+        Operation *r_op = cand.reader.getOperation();
+        if (consumed.count(w_op) || consumed.count(r_op)) {
           continue;
         }
-
-        llvm::errs() << "[MemoryAccessStreamingFusion] Attempting to fuse "
-                        "tasks (benefit: "
-                     << candidate.fusion_benefit << ")\n";
-
-        if (fuser.performFusion(candidate)) {
-          fused_tasks.insert(writer_op);
-          fused_tasks.insert(reader_op);
+        Value rechecked_interm;
+        if (round_fusions > 0 &&
+            (!canFuseStreamingPair(cand.writer, cand.reader,
+                                   rechecked_interm) ||
+             rechecked_interm != cand.intermediate)) {
+          continue;
+        }
+        if (fuseStreamingPair(cand)) {
+          consumed.insert(w_op);
+          consumed.insert(r_op);
           ++round_fusions;
         }
       }
-
-      llvm::errs() << "[MemoryAccessStreamingFusion] Round " << iter
-                   << ": fused " << round_fusions << " task pairs\n";
-
-      total_fusions += round_fusions;
-
-      // If no fusions happened this round, we've converged.
       if (round_fusions == 0) {
         break;
       }
     }
-
-    llvm::errs() << "[MemoryAccessStreamingFusion] Total fusions: "
-                 << total_fusions << "\n";
   }
 };
 
 } // namespace
-
-//===----------------------------------------------------------------------===//
-// Pass Registration
-//===----------------------------------------------------------------------===//
 
 std::unique_ptr<Pass> mlir::taskflow::createMemoryAccessStreamingFusionPass() {
   return std::make_unique<MemoryAccessStreamingFusionPass>();

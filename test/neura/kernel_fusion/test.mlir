@@ -1,5 +1,3 @@
-// UNSUPPORTED: true
-// TODO: Re-enable after migrating AffineToTaskflow and FuseTaskPass to ins/outs.
 // RUN: mlir-amoeba-opt %s \
 // RUN:   --affine-loop-tree-serialization \
 // RUN:   --convert-affine-to-taskflow \
@@ -16,13 +14,28 @@ module {
 // Expected: Fused into one task; intermediate store/load eliminated.
 // =============================================================================
 
-// CHECK-LABEL: func.func @test_producer_consumer
-// CHECK:         taskflow.task @fused_pc
-// CHECK:           arith.addf
-// CHECK-NEXT:      arith.mulf
-// CHECK-NEXT:      memref.store
-// CHECK-NOT:     taskflow.task
-// CHECK:         return
+// CHECK-LABEL: func.func @test_producer_consumer(%arg0: memref<64xf32>, %arg1: memref<64xf32>, %arg2: memref<64xf32>, %arg3: memref<64xf32>) {
+// CHECK-NEXT:    %cst = arith.constant 2.000000e+00 : f32
+// CHECK-NEXT:    taskflow.task @fused_pc ins(%arg0, %arg1, %cst : memref<64xf32>, memref<64xf32>, f32) outs(%arg3 : memref<64xf32>) : (memref<64xf32>, memref<64xf32>, f32, memref<64xf32>) -> () {
+// CHECK-NEXT:    ^bb0(%arg4: memref<64xf32>, %arg5: memref<64xf32>, %arg6: f32, %arg7: memref<64xf32>):
+// CHECK-NEXT:      %c0 = arith.constant 0 : index
+// CHECK-NEXT:      %c64 = arith.constant 64 : index
+// CHECK-NEXT:      %c1 = arith.constant 1 : index
+// CHECK-NEXT:      %0 = taskflow.counter from %c0 to %c64 step %c1 : index
+// CHECK-NEXT:      "taskflow.hyperblock"(%0) <{operandSegmentSizes = array<i32: 1, 0>}> ({
+// CHECK-NEXT:      ^bb0(%arg8: index):
+// CHECK-NEXT:        %1 = memref.load %arg4[%arg8] : memref<64xf32>
+// CHECK-NEXT:        %2 = memref.load %arg5[%arg8] : memref<64xf32>
+// CHECK-NEXT:        %3 = arith.addf %1, %2 : f32
+// CHECK-NEXT:        %4 = arith.mulf %3, %arg6 : f32
+// CHECK-NEXT:        memref.store %4, %arg7[%arg8] : memref<64xf32>
+// CHECK-NEXT:        taskflow.hyperblock.yield
+// CHECK-NEXT:      }) : (index) -> ()
+// CHECK-NEXT:      taskflow.yield
+// CHECK-NEXT:    }
+// CHECK-NEXT:    return
+// CHECK-NEXT:  }
+
 
 func.func @test_producer_consumer(%A: memref<64xf32>, %B: memref<64xf32>,
                                   %C: memref<64xf32>, %D: memref<64xf32>) {
@@ -47,14 +60,30 @@ func.func @test_producer_consumer(%A: memref<64xf32>, %B: memref<64xf32>,
 // Expected: Fused into one task with deduplicated read of A.
 // =============================================================================
 
-// CHECK-LABEL: func.func @test_sibling
-// CHECK:         taskflow.task @fused_sibling
-// CHECK:           arith.mulf
-// CHECK:           memref.store
-// CHECK:           arith.addf
-// CHECK:           memref.store
-// CHECK-NOT:     taskflow.task
-// CHECK:         return
+// CHECK-LABEL: func.func @test_sibling(%arg0: memref<64xf32>, %arg1: memref<64xf32>, %arg2: memref<64xf32>) {
+// CHECK-NEXT:    %cst = arith.constant 3.000000e+00 : f32
+// CHECK-NEXT:    %cst_0 = arith.constant 1.000000e+00 : f32
+// CHECK-NEXT:    taskflow.task @fused_sibling ins(%arg0, %cst, %cst_0 : memref<64xf32>, f32, f32) outs(%arg1, %arg2 : memref<64xf32>, memref<64xf32>) : (memref<64xf32>, f32, f32, memref<64xf32>, memref<64xf32>) -> () {
+// CHECK-NEXT:    ^bb0(%arg3: memref<64xf32>, %arg4: f32, %arg5: f32, %arg6: memref<64xf32>, %arg7: memref<64xf32>):
+// CHECK-NEXT:      %c0 = arith.constant 0 : index
+// CHECK-NEXT:      %c64 = arith.constant 64 : index
+// CHECK-NEXT:      %c1 = arith.constant 1 : index
+// CHECK-NEXT:      %0 = taskflow.counter from %c0 to %c64 step %c1 : index
+// CHECK-NEXT:      "taskflow.hyperblock"(%0) <{operandSegmentSizes = array<i32: 1, 0>}> ({
+// CHECK-NEXT:      ^bb0(%arg8: index):
+// CHECK-NEXT:        %1 = memref.load %arg3[%arg8] : memref<64xf32>
+// CHECK-NEXT:        %2 = arith.mulf %1, %arg4 : f32
+// CHECK-NEXT:        memref.store %2, %arg6[%arg8] : memref<64xf32>
+// CHECK-NEXT:        %3 = memref.load %arg3[%arg8] : memref<64xf32>
+// CHECK-NEXT:        %4 = arith.addf %3, %arg5 : f32
+// CHECK-NEXT:        memref.store %4, %arg7[%arg8] : memref<64xf32>
+// CHECK-NEXT:        taskflow.hyperblock.yield
+// CHECK-NEXT:      }) : (index) -> ()
+// CHECK-NEXT:      taskflow.yield
+// CHECK-NEXT:    }
+// CHECK-NEXT:    return
+// CHECK-NEXT:  }
+
 
 func.func @test_sibling(%A: memref<64xf32>, %B: memref<64xf32>,
                          %C: memref<64xf32>) {
@@ -79,10 +108,42 @@ func.func @test_sibling(%A: memref<64xf32>, %B: memref<64xf32>,
 // Expected: Two separate tasks remain.
 // =============================================================================
 
-// CHECK-LABEL: func.func @test_no_shared_input
-// CHECK:         taskflow.task @Task_0
-// CHECK:         taskflow.task @Task_1
-// CHECK:         return
+// CHECK-LABEL: func.func @test_no_shared_input(%arg0: memref<64xf32>, %arg1: memref<64xf32>, %arg2: memref<64xf32>, %arg3: memref<64xf32>) {
+// CHECK-NEXT:    %cst = arith.constant 2.000000e+00 : f32
+// CHECK-NEXT:    %cst_0 = arith.constant 3.000000e+00 : f32
+// CHECK-NEXT:    taskflow.task @Task_0 ins(%arg0, %cst : memref<64xf32>, f32) outs(%arg2 : memref<64xf32>) : (memref<64xf32>, f32, memref<64xf32>) -> () {
+// CHECK-NEXT:    ^bb0(%arg4: memref<64xf32>, %arg5: f32, %arg6: memref<64xf32>):
+// CHECK-NEXT:      %c0 = arith.constant 0 : index
+// CHECK-NEXT:      %c64 = arith.constant 64 : index
+// CHECK-NEXT:      %c1 = arith.constant 1 : index
+// CHECK-NEXT:      %0 = taskflow.counter from %c0 to %c64 step %c1 : index
+// CHECK-NEXT:      "taskflow.hyperblock"(%0) <{operandSegmentSizes = array<i32: 1, 0>}> ({
+// CHECK-NEXT:      ^bb0(%arg7: index):
+// CHECK-NEXT:        %1 = memref.load %arg4[%arg7] : memref<64xf32>
+// CHECK-NEXT:        %2 = arith.mulf %1, %arg5 : f32
+// CHECK-NEXT:        memref.store %2, %arg6[%arg7] : memref<64xf32>
+// CHECK-NEXT:        taskflow.hyperblock.yield
+// CHECK-NEXT:      }) : (index) -> ()
+// CHECK-NEXT:      taskflow.yield
+// CHECK-NEXT:    }
+// CHECK-NEXT:    taskflow.task @Task_1 ins(%arg1, %cst_0 : memref<64xf32>, f32) outs(%arg3 : memref<64xf32>) : (memref<64xf32>, f32, memref<64xf32>) -> () {
+// CHECK-NEXT:    ^bb0(%arg4: memref<64xf32>, %arg5: f32, %arg6: memref<64xf32>):
+// CHECK-NEXT:      %c0 = arith.constant 0 : index
+// CHECK-NEXT:      %c64 = arith.constant 64 : index
+// CHECK-NEXT:      %c1 = arith.constant 1 : index
+// CHECK-NEXT:      %0 = taskflow.counter from %c0 to %c64 step %c1 : index
+// CHECK-NEXT:      "taskflow.hyperblock"(%0) <{operandSegmentSizes = array<i32: 1, 0>}> ({
+// CHECK-NEXT:      ^bb0(%arg7: index):
+// CHECK-NEXT:        %1 = memref.load %arg4[%arg7] : memref<64xf32>
+// CHECK-NEXT:        %2 = arith.addf %1, %arg5 : f32
+// CHECK-NEXT:        memref.store %2, %arg6[%arg7] : memref<64xf32>
+// CHECK-NEXT:        taskflow.hyperblock.yield
+// CHECK-NEXT:      }) : (index) -> ()
+// CHECK-NEXT:      taskflow.yield
+// CHECK-NEXT:    }
+// CHECK-NEXT:    return
+// CHECK-NEXT:  }
+
 
 func.func @test_no_shared_input(%A: memref<64xf32>, %B: memref<64xf32>,
                                  %C: memref<64xf32>, %D: memref<64xf32>) {
@@ -107,14 +168,30 @@ func.func @test_no_shared_input(%A: memref<64xf32>, %B: memref<64xf32>,
 // Expected: All fused into one task; all intermediate store/load eliminated.
 // =============================================================================
 
-// CHECK-LABEL: func.func @test_chain
-// CHECK:         taskflow.task @fused_pc
-// CHECK:           arith.addf
-// CHECK-NEXT:      arith.mulf
-// CHECK-NEXT:      arith.addf
-// CHECK-NEXT:      memref.store
-// CHECK-NOT:     taskflow.task
-// CHECK:         return
+// CHECK-LABEL: func.func @test_chain(%arg0: memref<64xf32>, %arg1: memref<64xf32>, %arg2: memref<64xf32>, %arg3: memref<64xf32>, %arg4: memref<64xf32>) {
+// CHECK-NEXT:    %cst = arith.constant 2.000000e+00 : f32
+// CHECK-NEXT:    %cst_0 = arith.constant 1.000000e+00 : f32
+// CHECK-NEXT:    taskflow.task @fused_pc ins(%arg0, %arg1, %cst, %cst_0 : memref<64xf32>, memref<64xf32>, f32, f32) outs(%arg4 : memref<64xf32>) : (memref<64xf32>, memref<64xf32>, f32, f32, memref<64xf32>) -> () {
+// CHECK-NEXT:    ^bb0(%arg5: memref<64xf32>, %arg6: memref<64xf32>, %arg7: f32, %arg8: f32, %arg9: memref<64xf32>):
+// CHECK-NEXT:      %c0 = arith.constant 0 : index
+// CHECK-NEXT:      %c64 = arith.constant 64 : index
+// CHECK-NEXT:      %c1 = arith.constant 1 : index
+// CHECK-NEXT:      %0 = taskflow.counter from %c0 to %c64 step %c1 : index
+// CHECK-NEXT:      "taskflow.hyperblock"(%0) <{operandSegmentSizes = array<i32: 1, 0>}> ({
+// CHECK-NEXT:      ^bb0(%arg10: index):
+// CHECK-NEXT:        %1 = memref.load %arg5[%arg10] : memref<64xf32>
+// CHECK-NEXT:        %2 = memref.load %arg6[%arg10] : memref<64xf32>
+// CHECK-NEXT:        %3 = arith.addf %1, %2 : f32
+// CHECK-NEXT:        %4 = arith.mulf %3, %arg7 : f32
+// CHECK-NEXT:        %5 = arith.addf %4, %arg8 : f32
+// CHECK-NEXT:        memref.store %5, %arg9[%arg10] : memref<64xf32>
+// CHECK-NEXT:        taskflow.hyperblock.yield
+// CHECK-NEXT:      }) : (index) -> ()
+// CHECK-NEXT:      taskflow.yield
+// CHECK-NEXT:    }
+// CHECK-NEXT:    return
+// CHECK-NEXT:  }
+
 
 func.func @test_chain(%A: memref<64xf32>, %B: memref<64xf32>,
                        %C: memref<64xf32>, %D: memref<64xf32>,
@@ -148,11 +225,54 @@ func.func @test_chain(%A: memref<64xf32>, %B: memref<64xf32>,
 // Expected: Two separate tasks remain.
 // =============================================================================
 
-// CHECK-LABEL: func.func @test_sibling_rejected_compute
-// CHECK:         taskflow.task @Task_0
-// CHECK:         taskflow.task @Task_1
-// CHECK-NOT:     fused_sibling
-// CHECK:         return
+// CHECK-LABEL: func.func @test_sibling_rejected_compute(%arg0: memref<64xf32>, %arg1: memref<64xf32>, %arg2: memref<64xf32>) {
+// CHECK-NEXT:    %cst = arith.constant 1.500000e+00 : f32
+// CHECK-NEXT:    %cst_0 = arith.constant 2.500000e+00 : f32
+// CHECK-NEXT:    taskflow.task @Task_0 ins(%arg0, %cst, %cst_0 : memref<64xf32>, f32, f32) outs(%arg1 : memref<64xf32>) : (memref<64xf32>, f32, f32, memref<64xf32>) -> () {
+// CHECK-NEXT:    ^bb0(%arg3: memref<64xf32>, %arg4: f32, %arg5: f32, %arg6: memref<64xf32>):
+// CHECK-NEXT:      %c0 = arith.constant 0 : index
+// CHECK-NEXT:      %c64 = arith.constant 64 : index
+// CHECK-NEXT:      %c1 = arith.constant 1 : index
+// CHECK-NEXT:      %0 = taskflow.counter from %c0 to %c64 step %c1 : index
+// CHECK-NEXT:      "taskflow.hyperblock"(%0) <{operandSegmentSizes = array<i32: 1, 0>}> ({
+// CHECK-NEXT:      ^bb0(%arg7: index):
+// CHECK-NEXT:        %1 = memref.load %arg3[%arg7] : memref<64xf32>
+// CHECK-NEXT:        %2 = arith.mulf %1, %arg4 : f32
+// CHECK-NEXT:        %3 = arith.mulf %2, %arg5 : f32
+// CHECK-NEXT:        %4 = arith.mulf %3, %arg4 : f32
+// CHECK-NEXT:        %5 = arith.mulf %4, %arg5 : f32
+// CHECK-NEXT:        %6 = arith.mulf %5, %arg4 : f32
+// CHECK-NEXT:        %7 = arith.mulf %6, %arg5 : f32
+// CHECK-NEXT:        %8 = arith.addf %7, %1 : f32
+// CHECK-NEXT:        memref.store %8, %arg6[%arg7] : memref<64xf32>
+// CHECK-NEXT:        taskflow.hyperblock.yield
+// CHECK-NEXT:      }) : (index) -> ()
+// CHECK-NEXT:      taskflow.yield
+// CHECK-NEXT:    }
+// CHECK-NEXT:    taskflow.task @Task_1 ins(%arg0, %cst_0, %cst : memref<64xf32>, f32, f32) outs(%arg2 : memref<64xf32>) : (memref<64xf32>, f32, f32, memref<64xf32>) -> () {
+// CHECK-NEXT:    ^bb0(%arg3: memref<64xf32>, %arg4: f32, %arg5: f32, %arg6: memref<64xf32>):
+// CHECK-NEXT:      %c0 = arith.constant 0 : index
+// CHECK-NEXT:      %c64 = arith.constant 64 : index
+// CHECK-NEXT:      %c1 = arith.constant 1 : index
+// CHECK-NEXT:      %0 = taskflow.counter from %c0 to %c64 step %c1 : index
+// CHECK-NEXT:      "taskflow.hyperblock"(%0) <{operandSegmentSizes = array<i32: 1, 0>}> ({
+// CHECK-NEXT:      ^bb0(%arg7: index):
+// CHECK-NEXT:        %1 = memref.load %arg3[%arg7] : memref<64xf32>
+// CHECK-NEXT:        %2 = arith.mulf %1, %arg4 : f32
+// CHECK-NEXT:        %3 = arith.mulf %2, %arg5 : f32
+// CHECK-NEXT:        %4 = arith.mulf %3, %arg4 : f32
+// CHECK-NEXT:        %5 = arith.mulf %4, %arg5 : f32
+// CHECK-NEXT:        %6 = arith.mulf %5, %arg4 : f32
+// CHECK-NEXT:        %7 = arith.mulf %6, %arg5 : f32
+// CHECK-NEXT:        %8 = arith.addf %7, %1 : f32
+// CHECK-NEXT:        memref.store %8, %arg6[%arg7] : memref<64xf32>
+// CHECK-NEXT:        taskflow.hyperblock.yield
+// CHECK-NEXT:      }) : (index) -> ()
+// CHECK-NEXT:      taskflow.yield
+// CHECK-NEXT:    }
+// CHECK-NEXT:    return
+// CHECK-NEXT:  }
+
 
 func.func @test_sibling_rejected_compute(%A: memref<64xf32>,
                                           %B: memref<64xf32>,
@@ -193,9 +313,54 @@ func.func @test_sibling_rejected_compute(%A: memref<64xf32>,
 // Expected: Two separate tasks remain.
 // =============================================================================
 
-// CHECK-LABEL: func.func @test_sibling_rejected_memory
-// CHECK-NOT:         taskflow.task @fused_sibling
-// CHECK:         return
+// CHECK-LABEL: func.func @test_sibling_rejected_memory(%arg0: memref<64xf32>, %arg1: memref<64xf32>, %arg2: memref<64xf32>, %arg3: memref<64xf32>, %arg4: memref<64xf32>, %arg5: memref<64xf32>, %arg6: memref<64xf32>) {
+// CHECK-NEXT:    taskflow.task @Task_0 ins(%arg0, %arg1, %arg2 : memref<64xf32>, memref<64xf32>, memref<64xf32>) outs(%arg3 : memref<64xf32>) : (memref<64xf32>, memref<64xf32>, memref<64xf32>, memref<64xf32>) -> () {
+// CHECK-NEXT:    ^bb0(%arg7: memref<64xf32>, %arg8: memref<64xf32>, %arg9: memref<64xf32>, %arg10: memref<64xf32>):
+// CHECK-NEXT:      %c0 = arith.constant 0 : index
+// CHECK-NEXT:      %c64 = arith.constant 64 : index
+// CHECK-NEXT:      %c1 = arith.constant 1 : index
+// CHECK-NEXT:      %0 = taskflow.counter from %c0 to %c64 step %c1 : index
+// CHECK-NEXT:      "taskflow.hyperblock"(%0) <{operandSegmentSizes = array<i32: 1, 0>}> ({
+// CHECK-NEXT:      ^bb0(%arg11: index):
+// CHECK-NEXT:        %1 = memref.load %arg7[%arg11] : memref<64xf32>
+// CHECK-NEXT:        %2 = memref.load %arg8[%arg11] : memref<64xf32>
+// CHECK-NEXT:        %3 = memref.load %arg9[%arg11] : memref<64xf32>
+// CHECK-NEXT:        %4 = arith.addf %1, %2 : f32
+// CHECK-NEXT:        %5 = arith.mulf %4, %3 : f32
+// CHECK-NEXT:        %6 = arith.mulf %5, %1 : f32
+// CHECK-NEXT:        %7 = arith.addf %6, %2 : f32
+// CHECK-NEXT:        %8 = arith.mulf %7, %3 : f32
+// CHECK-NEXT:        %9 = arith.addf %8, %1 : f32
+// CHECK-NEXT:        memref.store %9, %arg10[%arg11] : memref<64xf32>
+// CHECK-NEXT:        taskflow.hyperblock.yield
+// CHECK-NEXT:      }) : (index) -> ()
+// CHECK-NEXT:      taskflow.yield
+// CHECK-NEXT:    }
+// CHECK-NEXT:    taskflow.task @Task_1 ins(%arg0, %arg4, %arg5 : memref<64xf32>, memref<64xf32>, memref<64xf32>) outs(%arg6 : memref<64xf32>) : (memref<64xf32>, memref<64xf32>, memref<64xf32>, memref<64xf32>) -> () {
+// CHECK-NEXT:    ^bb0(%arg7: memref<64xf32>, %arg8: memref<64xf32>, %arg9: memref<64xf32>, %arg10: memref<64xf32>):
+// CHECK-NEXT:      %c0 = arith.constant 0 : index
+// CHECK-NEXT:      %c64 = arith.constant 64 : index
+// CHECK-NEXT:      %c1 = arith.constant 1 : index
+// CHECK-NEXT:      %0 = taskflow.counter from %c0 to %c64 step %c1 : index
+// CHECK-NEXT:      "taskflow.hyperblock"(%0) <{operandSegmentSizes = array<i32: 1, 0>}> ({
+// CHECK-NEXT:      ^bb0(%arg11: index):
+// CHECK-NEXT:        %1 = memref.load %arg7[%arg11] : memref<64xf32>
+// CHECK-NEXT:        %2 = memref.load %arg8[%arg11] : memref<64xf32>
+// CHECK-NEXT:        %3 = memref.load %arg9[%arg11] : memref<64xf32>
+// CHECK-NEXT:        %4 = arith.addf %1, %2 : f32
+// CHECK-NEXT:        %5 = arith.mulf %4, %3 : f32
+// CHECK-NEXT:        %6 = arith.mulf %5, %1 : f32
+// CHECK-NEXT:        %7 = arith.addf %6, %2 : f32
+// CHECK-NEXT:        %8 = arith.mulf %7, %3 : f32
+// CHECK-NEXT:        %9 = arith.addf %8, %1 : f32
+// CHECK-NEXT:        memref.store %9, %arg10[%arg11] : memref<64xf32>
+// CHECK-NEXT:        taskflow.hyperblock.yield
+// CHECK-NEXT:      }) : (index) -> ()
+// CHECK-NEXT:      taskflow.yield
+// CHECK-NEXT:    }
+// CHECK-NEXT:    return
+// CHECK-NEXT:  }
+
 
 func.func @test_sibling_rejected_memory(%A: memref<64xf32>,
                                          %B: memref<64xf32>,
