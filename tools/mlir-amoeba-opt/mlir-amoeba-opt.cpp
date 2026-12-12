@@ -25,6 +25,7 @@
 #include "Conversion/AmoebaConversionPasses.h"
 #include "TaskflowDialect/TaskflowDialect.h"
 #include "TaskflowDialect/TaskflowPasses.h"
+#include "TaskflowDialect/Transforms/BufferizableOpInterfaceImpl.h"
 
 int main(int argc, char **argv) {
   // Registers MLIR dialects.
@@ -53,6 +54,7 @@ int main(int argc, char **argv) {
   mlir::scf::registerBufferizableOpInterfaceExternalModels(registry);
   mlir::bufferization::func_ext::registerBufferizableOpInterfaceExternalModels(
       registry);
+  mlir::taskflow::registerBufferizableOpInterfaceExternalModels(registry);
 
   mlir::registerAllPasses();
   mlir::registerAmoebaConversionPasses();
@@ -60,6 +62,7 @@ int main(int argc, char **argv) {
   mlir::taskflow::registerPasses();
   mlir::taskflow::registerTosaToAffineConversionPassPipeline();
   mlir::taskflow::registerLinalgToAffineConversionPassPipeline();
+  mlir::taskflow::registerTensorTaskflowBufferizationPassPipeline();
 
   // Register all standard conversion passes
   mlir::registerConversionPasses();
