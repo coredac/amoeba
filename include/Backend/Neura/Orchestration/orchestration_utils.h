@@ -16,12 +16,6 @@
 namespace mlir {
 namespace taskflow {
 
-// Computes direct producer -> consumer edges across `taskflow.task` ops in
-// `block`, combining SSA result edges with `outs(%buf)` -> `ins(%buf)` RAW
-// buffer dependencies.
-llvm::SmallVector<std::pair<TaskflowTaskOp, TaskflowTaskOp>>
-collectBlockTaskDependencies(Block &block);
-
 // Grid constants.
 
 constexpr int kCgraGridRows = 4;

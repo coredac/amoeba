@@ -1,6 +1,7 @@
 // Shared CGRA orchestration utilities.
 
 #include "Backend/Neura/Orchestration/orchestration_utils.h"
+#include "TaskflowDialect/Analysis/TaskflowDependencyAnalysis.h"
 #include "TaskflowDialect/TaskflowOps.h"
 #include "mlir/IR/Builders.h"
 #include "llvm/ADT/DenseMap.h"
@@ -24,58 +25,6 @@ using llvm::SmallVector;
 
 namespace mlir {
 namespace taskflow {
-
-// Extracts producer -> consumer dependency edges across tasks within a block.
-//
-// In post-bufferized IR, tasks write into physical `outs(...)` buffers without
-// returning memref SSA values, so `%buf.getDefiningOp()` points to the buffer
-// allocation rather than the writer task. This helper recovers edges from:
-//   1. Direct SSA value edges (scalar/tensor task results).
-//   2. RAW buffer edges (`outs(%buf)` of a producer -> `ins(%buf)` of a
-//      downstream consumer).
-//
-// Example:
-//   %buf = memref.alloc() : memref<16xf32>
-//   taskflow.task @Task_0 ins(%a)   outs(%buf)  // produces %buf
-//   taskflow.task @Task_1 ins(%buf) outs(%out1) // RAW edge: Task_0 -> Task_1
-SmallVector<std::pair<TaskflowTaskOp, TaskflowTaskOp>>
-collectBlockTaskDependencies(Block &block) {
-  llvm::SetVector<std::pair<Operation *, Operation *>> unique_edges;
-  llvm::DenseMap<Value, TaskflowTaskOp> latest_writer;
-
-  auto add_edge = [&](TaskflowTaskOp producer, TaskflowTaskOp consumer) {
-    if (producer && consumer && producer != consumer) {
-      unique_edges.insert({producer.getOperation(), consumer.getOperation()});
-    }
-  };
-
-  for (Operation &op : block) {
-    auto task = dyn_cast<TaskflowTaskOp>(&op);
-    if (!task) {
-      continue;
-    }
-    for (Value operand : task->getOperands()) {
-      if (auto producer = operand.getDefiningOp<TaskflowTaskOp>()) {
-        add_edge(producer, task);
-      }
-    }
-    for (Value mem : task.getReadMemRefs()) {
-      if (auto writer = latest_writer.lookup(mem)) {
-        add_edge(writer, task);
-      }
-    }
-    for (Value mem : task.getOutputs()) {
-      latest_writer[mem] = task;
-    }
-  }
-
-  SmallVector<std::pair<TaskflowTaskOp, TaskflowTaskOp>> result;
-  result.reserve(unique_edges.size());
-  for (auto [p, c] : unique_edges) {
-    result.emplace_back(cast<TaskflowTaskOp>(p), cast<TaskflowTaskOp>(c));
-  }
-  return result;
-}
 
 // Internal helpers
 

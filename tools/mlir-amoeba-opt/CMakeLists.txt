@@ -5,6 +5,7 @@ set(LIBS
         ${dialect_libs}
         ${conversion_libs}
         MLIRAmoebaBackends
+        MLIRTaskflowBufferizableOpInterfaceImpl
         MLIRTaskflowTransforms
         MLIRAmoebaConversion
         MLIRTaskflow
