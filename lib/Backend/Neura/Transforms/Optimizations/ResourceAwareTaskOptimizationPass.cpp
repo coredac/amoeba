@@ -13,9 +13,10 @@
 //
 //===----------------------------------------------------------------------===//
 
+#include "Backend/Neura/NeuraBackendPasses.h"
+#include "TaskflowDialect/Analysis/TaskflowDependencyAnalysis.h"
 #include "TaskflowDialect/TaskflowDialect.h"
 #include "TaskflowDialect/TaskflowOps.h"
-#include "Backend/Neura/NeuraBackendPasses.h"
 
 #include "NeuraDialect/Architecture/Architecture.h"
 #include "NeuraDialect/Mapping/mapping_util.h"
@@ -29,14 +30,19 @@
 #include "mlir/IR/Builders.h"
 #include "mlir/IR/BuiltinOps.h"
 #include "mlir/IR/IRMapping.h"
+#include "mlir/Interfaces/SideEffectInterfaces.h"
 #include "mlir/Pass/Pass.h"
 #include "mlir/Pass/PassManager.h"
 #include "llvm/ADT/DenseMap.h"
+#include "llvm/ADT/SmallPtrSet.h"
 #include "llvm/ADT/SmallVector.h"
+#include "llvm/Support/Debug.h"
 #include "llvm/Support/raw_ostream.h"
 
 #include <algorithm>
 #include <set>
+
+#define DEBUG_TYPE "resource-aware-task-optimization"
 
 using namespace mlir;
 using namespace mlir::taskflow;
@@ -228,87 +234,114 @@ struct TaskGraphNode {
   int64_t estimatedLatency() const { return ii * (trip_count - 1) + steps; }
 };
 
+// Returns true if two tasks have any RAW, WAR, or WAW dependency across
+// potentially aliasing `ins` / `outs` memref operands.
+static bool hasAliasingMemoryConflict(TaskflowTaskOp task_a,
+    TaskflowTaskOp task_b) {
+  SmallVector<Value> reads_a = task_a.getReadMemRefs();
+  SmallVector<Value> reads_b = task_b.getReadMemRefs();
+  for (Value out_a : task_a.getOutputs()) {
+    for (Value out_b : task_b.getOutputs()) {
+      if (mayAliasMemRef(out_a, out_b)) {
+        return true;
+      }
+    }
+    for (Value in_b : reads_b) {
+      if (mayAliasMemRef(out_a, in_b)) {
+        return true;
+      }
+    }
+  }
+  for (Value out_b : task_b.getOutputs()) {
+    for (Value in_a : reads_a) {
+      if (mayAliasMemRef(out_b, in_a)) {
+        return true;
+      }
+    }
+  }
+  return false;
+}
+
 class TaskDependencyGraph {
 public:
   SmallVector<std::unique_ptr<TaskGraphNode>> nodes;
   DenseMap<Operation *, TaskGraphNode *> op_to_node;
 
   void build(func::FuncOp func, bool skip_mapper = false) {
-    // 1. Creates TaskGraphNodes.
     size_t task_id = 0;
-    func.walk([&](TaskflowTaskOp task) {
-      auto node = std::make_unique<TaskGraphNode>(task_id++, task);
+    for (Block &block : func.getBlocks()) {
+      SmallVector<TaskGraphNode *> block_nodes;
+      for (Operation &op : block) {
+        auto task = dyn_cast<TaskflowTaskOp>(&op);
+        if (!task) {
+          continue;
+        }
+        auto node = std::make_unique<TaskGraphNode>(task_id++, task);
+        // Pre-profiled (e.g., fused) tasks skip speculative Neura lowering.
+        bool has_precomputed =
+            task->hasAttr("compiled_ii") && task->hasAttr("profile_info");
+        if (!has_precomputed) {
+          profileTask(node.get(), task, skip_mapper);
+        }
 
-      // If the task already has profiling attributes (e.g., from fusion),
-      // skip expensive speculative lowering and use those directly.
-      bool has_precomputed =
-          task->hasAttr("compiled_ii") && task->hasAttr("profile_info");
-      if (!has_precomputed) {
-        // Speculative lowering to Neura to get real metrics.
-        profileTask(node.get(), task, skip_mapper);
+        if (auto attr = task->getAttrOfType<IntegerAttr>("trip_count")) {
+          node->trip_count = attr.getInt();
+        } else {
+          node->trip_count = computeTripCount(task);
+        }
+
+        if (auto profile =
+                task->getAttrOfType<DictionaryAttr>("profile_info")) {
+          if (auto dur =
+                  dyn_cast_or_null<IntegerAttr>(profile.get("duration"))) {
+            node->steps = dur.getInt();
+          }
+        }
+        if (auto attr = task->getAttrOfType<IntegerAttr>("compiled_ii")) {
+          node->ii = attr.getInt();
+        }
+        if (auto attr = task->getAttrOfType<IntegerAttr>("cgra_count")) {
+          node->cgra_count = attr.getInt();
+        }
+
+        op_to_node[task] = node.get();
+        block_nodes.push_back(node.get());
+        nodes.push_back(std::move(node));
       }
 
-      // Reads existing trip_count attribute if set by fusion.
-      if (auto attr = task->getAttrOfType<IntegerAttr>("trip_count")) {
-        node->trip_count = attr.getInt();
-      } else {
-        node->trip_count = computeTripCount(task);
+      for (auto [producer_op, consumer_op] :
+           collectBlockTaskDependencies(block)) {
+        auto *producer = op_to_node.lookup(producer_op.getOperation());
+        auto *consumer = op_to_node.lookup(consumer_op.getOperation());
+        if (producer && consumer) {
+          addEdge(producer, consumer);
+        }
       }
 
-      // Overrides with explicit attributes if present.
-      if (auto profile = task->getAttrOfType<DictionaryAttr>("profile_info"))
-        if (auto dur = dyn_cast_or_null<IntegerAttr>(profile.get("duration")))
-          node->steps = dur.getInt();
-      if (auto attr = task->getAttrOfType<IntegerAttr>("compiled_ii")) {
-        node->ii = attr.getInt();
+      // Record RAW/WAR/WAW edges across aliasing buffers (peeling
+      // subviews/casts
+      // and matching globals) so UtilizationFuser never merges conflicting
+      // tasks.
+      for (size_t i = 0; i < block_nodes.size(); ++i) {
+        for (size_t j = i + 1; j < block_nodes.size(); ++j) {
+          if (hasAliasingMemoryConflict(block_nodes[i]->op,
+                                        block_nodes[j]->op)) {
+            addEdge(block_nodes[i], block_nodes[j]);
+          }
+        }
       }
-      if (auto attr = task->getAttrOfType<IntegerAttr>("cgra_count")) {
-        node->cgra_count = attr.getInt();
-      }
+    }
 
-      op_to_node[task] = node.get();
-      nodes.push_back(std::move(node));
+    LLVM_DEBUG({
+      llvm::dbgs() << "TaskDependencyGraph: " << nodes.size() << " tasks\n";
+      for (auto &node : nodes) {
+        llvm::dbgs() << "  Task " << node->id << " (" << node->op.getTaskName()
+                     << "): trip_count=" << node->trip_count << ", ii=" << node->ii
+                     << ", steps=" << node->steps
+                     << ", preds=" << node->predecessors.size()
+                     << ", succs=" << node->successors.size() << "\node";
+      }
     });
-
-    // 2. Builds SSA edges (value dependencies between tasks).
-    for (auto &consumer : nodes) {
-      for (Value operand : consumer->op.getValueInputs()) {
-        if (auto producer_op = operand.getDefiningOp<TaskflowTaskOp>()) {
-          if (auto *producer = op_to_node[producer_op.getOperation()]) {
-            addEdge(producer, consumer.get());
-          }
-        }
-      }
-    }
-
-    // 3. Builds memory edges.
-    for (auto &consumer : nodes) {
-      // RAW: producer wrote a memref that this task reads.
-      for (Value memref : consumer->op.getWillReads()) {
-        if (auto producer_op = memref.getDefiningOp<TaskflowTaskOp>()) {
-          if (auto *producer = op_to_node[producer_op.getOperation()]) {
-            addEdge(producer, consumer.get());
-          }
-        }
-      }
-      // WAW/WAR: producer wrote or read a memref that this task writes.
-      for (Value memref : consumer->op.getWillWrites()) {
-        if (auto producer_op = memref.getDefiningOp<TaskflowTaskOp>()) {
-          if (auto *producer = op_to_node[producer_op.getOperation()]) {
-            addEdge(producer, consumer.get());
-          }
-        }
-      }
-    }
-
-    llvm::errs() << "TaskDependencyGraph: " << nodes.size() << " tasks\n";
-    for (auto &n : nodes) {
-      llvm::errs() << "  Task " << n->id << " (" << n->op.getTaskName().str()
-                   << "): trip_count=" << n->trip_count << ", ii=" << n->ii
-                   << ", steps=" << n->steps
-                   << ", preds=" << n->predecessors.size()
-                   << ", succs=" << n->successors.size() << "\n";
-    }
   }
 
   // Returns true if there is any (direct or transitive) dependency from
@@ -494,8 +527,8 @@ private:
       if (auto yield = dyn_cast<neura::YieldOp>(block.getTerminator())) {
         builder.setInsertionPoint(yield);
         SmallVector<Value> return_vals;
-        for (Value v : yield.getResults()) {
-          return_vals.push_back(v);
+        for (Value value : yield.getResults()) {
+          return_vals.push_back(value);
         }
         builder.create<func::ReturnOp>(loc, return_vals);
         yield.erase();
@@ -1057,8 +1090,7 @@ public:
   // Runs utilization fusion. Returns true if any fusions occurred.
   // Only performs ONE fusion per call — the caller should rebuild the graph
   // and call again if more fusions are desired.
-  bool fuse(func::FuncOp func, TaskDependencyGraph &graph,
-            ProfileFn profile_fn) {
+  bool fuse(TaskDependencyGraph &graph, ProfileFn profile_fn) {
     auto pair = findBestFusionCandidate(graph);
     if (!pair) {
       return false;
@@ -1066,11 +1098,12 @@ public:
 
     auto [node_a, node_b] = *pair;
 
-    llvm::errs() << "  Fuse: Task " << node_a->id << " ("
-                 << node_a->op.getTaskName().str() << ") + Task " << node_b->id
-                 << " (" << node_b->op.getTaskName().str() << ")\n";
+    LLVM_DEBUG(llvm::dbgs()
+               << "  Fuse: Task " << node_a->id << " ("
+               << node_a->op.getTaskName() << ") + Task " << node_b->id << " ("
+               << node_b->op.getTaskName() << ")\n");
 
-    return performFusion(func, node_a, node_b, graph, profile_fn);
+    return performFusion(node_a, node_b, profile_fn);
   }
 
 private:
@@ -1130,80 +1163,128 @@ private:
     auto *task_a = a->op.getOperation();
     auto *task_b = b->op.getOperation();
 
-    if (task_a->getBlock() != task_b->getBlock())
+    if (task_a->getBlock() != task_b->getBlock()) {
       return false;
+    }
 
-    // Ensures task_a is before task_b.
     if (!task_a->isBeforeInBlock(task_b)) {
       std::swap(task_a, task_b);
       std::swap(a, b);
     }
 
-    // Check: no other task between a and b should have an edge from/to a or b.
+    // Disallow fusing tasks with RAW, WAR, or WAW conflicts across aliasing
+    // buffers, or tasks with non-pure/region-bearing pre-kernel setup ops.
+    if (hasAliasingMemoryConflict(a->op, b->op)) {
+      return false;
+    }
+    for (TaskflowTaskOp fusion_task : {a->op, b->op}) {
+      for (Operation &inner : fusion_task.getBody().front()) {
+        if (isa<TaskflowCounterOp, neura::KernelOp, TaskflowYieldOp>(&inner)) {
+          continue;
+        }
+        if (!isPure(&inner) || inner.getNumRegions() != 0 ||
+            isa<memref::GetGlobalOp>(&inner)) {
+          return false;
+        }
+      }
+    }
+
     for (auto &node : graph.nodes) {
-      if (node.get() == a || node.get() == b)
+      if (node.get() == a || node.get() == b) {
         continue;
-
+      }
       auto *other_op = node->op.getOperation();
-      if (other_op->getBlock() != task_a->getBlock())
+      if (other_op->getBlock() != task_a->getBlock()) {
         continue;
-
-      // Is this node between task_a and task_b?
+      }
       if (task_a->isBeforeInBlock(other_op) &&
           other_op->isBeforeInBlock(task_b)) {
-        // Checks if this intermediate task has any dependency on a or b.
         if (!graph.areIndependent(a, node.get()) ||
             !graph.areIndependent(b, node.get())) {
           return false;
         }
       }
     }
+
+    // Guard against intervening ops (including dynamic `memref.alloc(%idx)` and
+    // nested control-flow regions containing tasks) that consume `task_a`'s SSA
+    // results, perform opaque memory effects, or touch/alias either task's
+    // buffers.
+    llvm::SmallPtrSet<Value, 8> task_a_results(a->op.getResults().begin(),
+                                               a->op.getResults().end());
+    SmallVector<Value> touched_buffers;
+    for (TaskflowTaskOp fusion_task : {a->op, b->op}) {
+      for (Value mem : fusion_task.getReadMemRefs()) {
+        touched_buffers.push_back(mem);
+      }
+      for (Value mem : fusion_task.getOutputs()) {
+        touched_buffers.push_back(mem);
+      }
+    }
+    auto aliases_touched = [&](Value value) {
+      return isa<BaseMemRefType>(value.getType()) &&
+             llvm::any_of(touched_buffers,
+                          [&](Value b_mem) { return mayAliasMemRef(value,
+                              b_mem); });
+    };
+    for (Operation *op = task_a->getNextNode(); op && op != task_b;
+         op = op->getNextNode()) {
+      if (isa<TaskflowTaskOp>(op)) {
+        continue;
+      }
+      bool hazard = false;
+      op->walk([&](Operation *nested) {
+        if (isa<TaskflowTaskOp>(nested) || hasUnscopedMemoryEffects(nested)) {
+          hazard = true;
+          return WalkResult::interrupt();
+        }
+        for (Value operand : nested->getOperands()) {
+          if (task_a_results.count(operand) ||
+              (!isPure(nested) && aliases_touched(operand))) {
+            hazard = true;
+            return WalkResult::interrupt();
+          }
+        }
+        return WalkResult::advance();
+      });
+      if (hazard) {
+        return false;
+      }
+    }
     return true;
   }
 
-  // Performs IR-level fusion of two independent tasks.
-  //
-  // DFG-Level Fusion:
-  //   Since this pass runs post-lowering, each task body is single-block
-  //   containing counter ops, one neura.kernel op, and a taskflow.yield.
-  //   Fusion concatenates both DFGs into a single neura.kernel (they are
-  //   independent, so just placed side-by-side).  The fused task is then
-  //   profiled through InsertDataMov + mapper to get accurate compiled_ii.
-  bool performFusion(func::FuncOp func, TaskGraphNode *node_a,
-                     TaskGraphNode *node_b, TaskDependencyGraph &graph,
+  // Fuses two independent post-lowering tasks by concatenating their single
+  // `neura.kernel` DFGs side-by-side and profiling the merged task through
+  // InsertDataMov + mapper to obtain an updated `compiled_ii`.
+  bool performFusion(TaskGraphNode *node_a, TaskGraphNode *node_b,
                      ProfileFn profile_fn) {
     auto task_a = node_a->op;
     auto task_b = node_b->op;
 
-    // Safety: both tasks must be in the same block.
     if (task_a->getBlock() != task_b->getBlock()) {
-      llvm::errs() << "  [Fuse] Skipping: tasks in different blocks\n";
+      LLVM_DEBUG(llvm::dbgs() << "  [Fuse] Skipping: different blocks\n");
       return false;
     }
-
-    // Safety: fusion requires single-block task bodies.
     if (!task_a.getBody().hasOneBlock() || !task_b.getBody().hasOneBlock()) {
-      llvm::errs() << "  [Fuse] Skipping: multi-block task body\n";
+      LLVM_DEBUG(llvm::dbgs() << "  [Fuse] Skipping: multi-block task body\n");
       return false;
     }
 
-    // Ensures task_a comes before task_b in the IR for correct dominance.
     if (!task_a->isBeforeInBlock(task_b)) {
       std::swap(task_a, task_b);
       std::swap(node_a, node_b);
     }
 
-    llvm::errs() << "  [Fuse] Merging " << task_a.getTaskName() << " + "
-                 << task_b.getTaskName() << "\n";
+    LLVM_DEBUG(llvm::dbgs() << "  [Fuse] Merging " << task_a.getTaskName()
+                            << " + " << task_b.getTaskName() << "\n");
 
-    // Computes the correct insertion point: must be after all operands of
-    // both tasks are defined, but before any consumer of either task's
-    // results. We find the latest-positioned operand definition and insert
-    // right after it.
+    // Place the fused task right after the latest operand definition so all
+    // buffers/constants allocated between `task_a` and `task_b` dominate it.
     Operation *latest_def = task_a.getOperation();
     auto updateLatest = [&](ValueRange operands) {
-      for (Value v : operands) {
-        if (auto *def_op = v.getDefiningOp()) {
+      for (Value value : operands) {
+        if (auto *def_op = value.getDefiningOp()) {
           if (def_op->getBlock() == task_a->getBlock() &&
               latest_def->isBeforeInBlock(def_op)) {
             latest_def = def_op;
@@ -1211,194 +1292,149 @@ private:
         }
       }
     };
-    updateLatest(task_a.getWillReads());
-    updateLatest(task_a.getWillWrites());
-    updateLatest(task_a.getValueInputs());
-    updateLatest(task_b.getWillReads());
-    updateLatest(task_b.getWillWrites());
-    updateLatest(task_b.getValueInputs());
+    updateLatest(task_a.getInputs());
+    updateLatest(task_a.getOutputs());
+    updateLatest(task_b.getInputs());
+    updateLatest(task_b.getOutputs());
 
-    // Inserts right after the latest operand definition.
     OpBuilder builder(latest_def->getBlock(),
                       std::next(Block::iterator(latest_def)));
 
-    // Step 1: Builds merged operand lists.
-    SmallVector<Value> merged_read_memrefs;
-    SmallVector<Value> merged_write_memrefs;
-    SmallVector<Value> merged_value_inputs;
-    SmallVector<Value> merged_original_read_memrefs;
-    SmallVector<Value> merged_original_write_memrefs;
-
-    // Deduplicates values when merging operand lists from both tasks.
-    auto addUnique = [](SmallVector<Value> &target, ValueRange source) {
-      for (Value v : source) {
-        if (llvm::find(target, v) == target.end()) {
-          target.push_back(v);
+    SmallVector<Value> merged_inputs;
+    SmallVector<Value> merged_outputs;
+    llvm::SmallDenseMap<Value, unsigned> in_idx, out_idx;
+    auto addUnique = [](SmallVectorImpl<Value> &target,
+                        llvm::SmallDenseMap<Value, unsigned> &idx_map,
+                        ValueRange source) {
+      for (Value value : source) {
+        if (!idx_map.count(value)) {
+          idx_map[value] = target.size();
+          target.push_back(value);
         }
       }
     };
 
-    addUnique(merged_read_memrefs, task_a.getWillReads());
-    addUnique(merged_read_memrefs, task_b.getWillReads());
-    addUnique(merged_write_memrefs, task_a.getWillWrites());
-    addUnique(merged_write_memrefs, task_b.getWillWrites());
-    addUnique(merged_value_inputs, task_a.getValueInputs());
-    addUnique(merged_value_inputs, task_b.getValueInputs());
-    addUnique(merged_original_read_memrefs, task_a.getOriginalReadMemrefs());
-    addUnique(merged_original_read_memrefs, task_b.getOriginalReadMemrefs());
-    addUnique(merged_original_write_memrefs, task_a.getOriginalWriteMemrefs());
-    addUnique(merged_original_write_memrefs, task_b.getOriginalWriteMemrefs());
+    SmallVector<Value> read_a = task_a.getReadMemRefs();
+    SmallVector<Value> read_b = task_b.getReadMemRefs();
+    SmallVector<Value> val_a = task_a.getNonMemRefInputs();
+    SmallVector<Value> val_b = task_b.getNonMemRefInputs();
+    addUnique(merged_inputs, in_idx, read_a);
+    addUnique(merged_inputs, in_idx, read_b);
+    addUnique(merged_inputs, in_idx, val_a);
+    addUnique(merged_inputs, in_idx, val_b);
+    addUnique(merged_outputs, out_idx, task_a.getOutputs());
+    addUnique(merged_outputs, out_idx, task_b.getOutputs());
 
-    // Step 2: Builds result types.
-    SmallVector<Type> read_output_types;
-    for (Value v : merged_read_memrefs) {
-      read_output_types.push_back(v.getType());
-    }
-    SmallVector<Type> write_output_types;
-    for (Value v : merged_write_memrefs) {
-      write_output_types.push_back(v.getType());
-    }
     SmallVector<Type> value_output_types;
-    for (Value v : task_a.getValueOutputs()) {
-      value_output_types.push_back(v.getType());
-    }
-    for (Value v : task_b.getValueOutputs()) {
-      value_output_types.push_back(v.getType());
-    }
+    value_output_types.append(task_a.getResultTypes().begin(),
+                              task_a.getResultTypes().end());
+    value_output_types.append(task_b.getResultTypes().begin(),
+                              task_b.getResultTypes().end());
 
-    // Step 3: Creates fused task name.
-    std::string fused_name = task_a.getTaskName().str() + "_" +
-                             task_b.getTaskName().str() + "_utilfused";
-
-    // Step 4: Creates the fused task op.
+    std::string fused_name =
+        (task_a.getTaskName() + "_" + task_b.getTaskName() + "_utilfused")
+            .str();
     auto fused_task = builder.create<TaskflowTaskOp>(
-        task_a.getLoc(), read_output_types, write_output_types,
-        value_output_types, merged_read_memrefs, merged_write_memrefs,
-        merged_value_inputs, fused_name, merged_original_read_memrefs,
-        merged_original_write_memrefs);
+        task_a.getLoc(), value_output_types, merged_inputs, merged_outputs,
+        fused_name);
 
-    // ================================================================
-    // Region-Level Fusion (single-block task bodies)
-    // ================================================================
+    Block *entry_block = new Block();
+    fused_task.getBody().push_back(entry_block);
+    for (Value value : merged_inputs) {
+      entry_block->addArgument(value.getType(), fused_task.getLoc());
+    }
+    for (Value value : merged_outputs) {
+      entry_block->addArgument(value.getType(), fused_task.getLoc());
+    }
 
-    // Step 5: Clones both task regions into the fused task body.
-    // Maps source task's block args to fused task's block args.
     auto buildTaskArgMapping = [&](TaskflowTaskOp orig_task,
-                                   Region &fused_region, IRMapping &mapping) {
+                                   IRMapping &mapping) {
       Block &src_entry = orig_task.getBody().front();
-      unsigned src_idx = 0;
-      unsigned read_count = orig_task.getWillReads().size();
-      unsigned write_count = orig_task.getWillWrites().size();
-
-      for (unsigned i = 0; i < read_count; ++i) {
-        Value orig_memref = orig_task.getWillReads()[i];
-        auto it = llvm::find(merged_read_memrefs, orig_memref);
-        assert(it != merged_read_memrefs.end());
-        unsigned fused_idx = std::distance(merged_read_memrefs.begin(), it);
-        mapping.map(src_entry.getArgument(src_idx + i),
-                    fused_region.front().getArgument(fused_idx));
+      unsigned num_ins = orig_task.getInputs().size();
+      for (unsigned i = 0; i < num_ins; ++i) {
+        mapping.map(src_entry.getArgument(i),
+                    entry_block->getArgument(in_idx[orig_task.getInputs()[i]]));
       }
-      src_idx += read_count;
-
-      for (unsigned i = 0; i < write_count; ++i) {
-        Value orig_memref = orig_task.getWillWrites()[i];
-        auto it = llvm::find(merged_write_memrefs, orig_memref);
-        assert(it != merged_write_memrefs.end());
-        unsigned fused_idx = merged_read_memrefs.size() +
-                             std::distance(merged_write_memrefs.begin(), it);
-        mapping.map(src_entry.getArgument(src_idx + i),
-                    fused_region.front().getArgument(fused_idx));
-      }
-      src_idx += write_count;
-
-      for (unsigned i = 0; i < orig_task.getValueInputs().size(); ++i) {
-        Value orig_val = orig_task.getValueInputs()[i];
-        auto it = llvm::find(merged_value_inputs, orig_val);
-        assert(it != merged_value_inputs.end());
-        unsigned fused_idx = merged_read_memrefs.size() +
-                             merged_write_memrefs.size() +
-                             std::distance(merged_value_inputs.begin(), it);
-        mapping.map(src_entry.getArgument(src_idx + i),
-                    fused_region.front().getArgument(fused_idx));
+      for (unsigned i = 0; i < orig_task.getOutputs().size(); ++i) {
+        mapping.map(src_entry.getArgument(num_ins + i),
+                    entry_block->getArgument(
+                        merged_inputs.size() +
+                        out_idx[orig_task.getOutputs()[i]]));
       }
     };
 
-    // Creates the fused task's entry block with merged block args.
-    Block *entry_block = new Block();
-    fused_task.getBody().push_back(entry_block);
-    for (Value v : merged_read_memrefs)
-      entry_block->addArgument(v.getType(), fused_task.getLoc());
-    for (Value v : merged_write_memrefs)
-      entry_block->addArgument(v.getType(), fused_task.getLoc());
-    for (Value v : merged_value_inputs)
-      entry_block->addArgument(v.getType(), fused_task.getLoc());
+    IRMapping mapping_a, mapping_b;
+    buildTaskArgMapping(task_a, mapping_a);
+    buildTaskArgMapping(task_b, mapping_b);
 
-    // Clones non-yield ops from task_a and task_b into fused entry block.
-    IRMapping mapping_a;
-    buildTaskArgMapping(task_a, fused_task.getBody(), mapping_a);
-
-    IRMapping mapping_b;
-    buildTaskArgMapping(task_b, fused_task.getBody(), mapping_b);
-
-    // Clones all non-yield ops from task_a's body into the fused entry block.
     {
       OpBuilder ob = OpBuilder::atBlockEnd(entry_block);
       for (Operation &op : task_a.getBody().front()) {
-        if (isa<TaskflowYieldOp>(&op))
-          continue;
-        ob.clone(op, mapping_a);
+        if (!isa<TaskflowYieldOp>(&op)) {
+          ob.clone(op, mapping_a);
+        }
       }
-    }
-
-    // Clones all non-yield ops from task_b's body into the fused entry block.
-    {
-      OpBuilder ob = OpBuilder::atBlockEnd(entry_block);
       for (Operation &op : task_b.getBody().front()) {
-        if (isa<TaskflowYieldOp>(&op))
-          continue;
-        ob.clone(op, mapping_b);
+        if (!isa<TaskflowYieldOp>(&op)) {
+          ob.clone(op, mapping_b);
+        }
       }
     }
 
-    // Identifies the two cloned kernels in the fused entry block.
-    neura::KernelOp cloned_kernel_a, cloned_kernel_b;
-    {
-      SmallVector<neura::KernelOp> fused_kernels;
-      fused_task.walk([&](neura::KernelOp k) { fused_kernels.push_back(k); });
-      assert(fused_kernels.size() == 2 &&
-             "[performFusion] expected exactly 2 cloned kernels");
-      cloned_kernel_a = fused_kernels[0];
-      cloned_kernel_b = fused_kernels[1];
-    }
+    SmallVector<neura::KernelOp> fused_kernels;
+    fused_task.walk([&](neura::KernelOp k) { fused_kernels.push_back(k); });
+    assert(fused_kernels.size() == 2 &&
+           "[performFusion] expected exactly 2 cloned kernels");
+    neura::KernelOp cloned_kernel_a = fused_kernels[0];
+    neura::KernelOp cloned_kernel_b = fused_kernels[1];
 
-    // Merges the two cloned kernels into one fused kernel.
     SmallVector<Value> merged_kernel_inputs;
-    auto addKernelInputs = [&](neura::KernelOp kernel) {
+    llvm::SmallDenseMap<Value, unsigned> kernel_in_idx;
+    for (neura::KernelOp kernel : {cloned_kernel_a, cloned_kernel_b}) {
       for (Value inp : kernel.getInputs()) {
-        if (llvm::find(merged_kernel_inputs, inp) ==
-            merged_kernel_inputs.end()) {
+        if (!kernel_in_idx.count(inp)) {
+          kernel_in_idx[inp] = merged_kernel_inputs.size();
           merged_kernel_inputs.push_back(inp);
         }
       }
-    };
-    addKernelInputs(cloned_kernel_a);
-    addKernelInputs(cloned_kernel_b);
+    }
 
-    // Concatenates iter_args from both kernels (kernel_a first, then kernel_b).
     SmallVector<Value> merged_iter_args;
-    for (Value v : cloned_kernel_a.getIterArgsInit())
-      merged_iter_args.push_back(v);
-    for (Value v : cloned_kernel_b.getIterArgsInit())
-      merged_iter_args.push_back(v);
+    for (Value value : cloned_kernel_a.getIterArgsInit()) {
+      merged_iter_args.push_back(value);
+    }
+    for (Value value : cloned_kernel_b.getIterArgsInit()) {
+      merged_iter_args.push_back(value);
+    }
 
-    // Concatenates result types from both kernels.
     SmallVector<Type> merged_kernel_results;
-    for (Type t : cloned_kernel_a.getResultTypes())
+    for (Type t : cloned_kernel_a.getResultTypes()) {
       merged_kernel_results.push_back(t);
-    for (Type t : cloned_kernel_b.getResultTypes())
+    }
+    for (Type t : cloned_kernel_b.getResultTypes()) {
       merged_kernel_results.push_back(t);
+    }
 
-    // Creates the fused kernel op right before cloned_kernel_a.
+    // Hoist any `task_b` pre-kernel setup ops feeding `fused_kernel` ahead of
+    // `cloned_kernel_a` so `fused_kernel` can remain at `cloned_kernel_a` while
+    // dominating all post-kernel ops of both tasks.
+    auto hoistBeforeKernelA = [&](Value value, auto &self) -> void {
+      Operation *def = value.getDefiningOp();
+      if (!def || def->getBlock() != entry_block ||
+          !cloned_kernel_a->isBeforeInBlock(def)) {
+        return;
+      }
+      for (Value opd : def->getOperands()) {
+        self(opd, self);
+      }
+      def->moveBefore(cloned_kernel_a);
+    };
+    for (Value value : merged_kernel_inputs) {
+      hoistBeforeKernelA(value, hoistBeforeKernelA);
+    }
+    for (Value value : merged_iter_args) {
+      hoistBeforeKernelA(value, hoistBeforeKernelA);
+    }
     OpBuilder fused_kb(cloned_kernel_a);
     auto fused_kernel = fused_kb.create<neura::KernelOp>(
         task_a.getLoc(), merged_kernel_results, merged_kernel_inputs,
@@ -1408,40 +1444,28 @@ private:
         /*kernel_metadata=*/nullptr);
     fused_kernel->setAttr("dataflow_mode", builder.getStringAttr("predicate"));
 
-    // Builds kernel entry block and block-arg mappings.
-    Region &fused_kernel_region = fused_kernel.getBody();
-    Block *kernel_body = builder.createBlock(&fused_kernel_region);
-    for (Value v : merged_kernel_inputs)
-      kernel_body->addArgument(v.getType(), task_a.getLoc());
-    for (Value v : merged_iter_args)
-      kernel_body->addArgument(v.getType(), task_a.getLoc());
+    Block *kernel_body = builder.createBlock(&fused_kernel.getBody());
+    for (Value value : merged_kernel_inputs) {
+      kernel_body->addArgument(value.getType(), task_a.getLoc());
+    }
+    for (Value value : merged_iter_args) {
+      kernel_body->addArgument(value.getType(), task_a.getLoc());
+    }
 
-    // Maps each original kernel's block args to the fused kernel's block args.
-    // iter_offset tracks where this kernel's iter_args start in the merged
-    // list.
     auto buildKernelArgMapping = [&](neura::KernelOp kernel,
                                      unsigned iter_offset) -> IRMapping {
       IRMapping km;
       Block &src_entry = kernel.getBody().front();
       unsigned src_idx = 0;
-
-      // Maps kernel input args.
       for (Value inp : kernel.getInputs()) {
-        auto it = llvm::find(merged_kernel_inputs, inp);
-        assert(it != merged_kernel_inputs.end());
-        unsigned fused_idx = std::distance(merged_kernel_inputs.begin(), it);
-        km.map(src_entry.getArgument(src_idx),
-               kernel_body->getArgument(fused_idx));
-        src_idx++;
+        km.map(src_entry.getArgument(src_idx++),
+               kernel_body->getArgument(kernel_in_idx[inp]));
       }
-
-      // Maps iter_args.
       for (unsigned i = 0; i < kernel.getIterArgsInit().size(); ++i) {
         km.map(src_entry.getArgument(src_idx + i),
                kernel_body->getArgument(merged_kernel_inputs.size() +
                                         iter_offset + i));
       }
-
       return km;
     };
 
@@ -1449,193 +1473,97 @@ private:
     IRMapping kernel_mapping_b = buildKernelArgMapping(
         cloned_kernel_b, cloned_kernel_a.getIterArgsInit().size());
 
-    // Clones DFG ops from both kernels and creates the combined neura.yield.
     {
       OpBuilder kb = OpBuilder::atBlockEnd(kernel_body);
-      for (auto &op : cloned_kernel_a.getBody().front().getOperations()) {
-        if (isa<neura::YieldOp>(&op))
-          continue;
-        kb.clone(op, kernel_mapping_a);
+      for (Operation &op : cloned_kernel_a.getBody().front().getOperations()) {
+        if (!isa<neura::YieldOp>(&op)) {
+          kb.clone(op, kernel_mapping_a);
+        }
       }
-      for (auto &op : cloned_kernel_b.getBody().front().getOperations()) {
-        if (isa<neura::YieldOp>(&op))
-          continue;
-        kb.clone(op, kernel_mapping_b);
+      for (Operation &op : cloned_kernel_b.getBody().front().getOperations()) {
+        if (!isa<neura::YieldOp>(&op)) {
+          kb.clone(op, kernel_mapping_b);
+        }
       }
 
-      // Collects yield operands from both kernels' original yields.
       SmallVector<Value> merged_iter_args_next;
       SmallVector<Value> merged_results;
-      if (auto yield_a = dyn_cast<neura::YieldOp>(
-              cloned_kernel_a.getBody().front().getTerminator())) {
-        for (Value v : yield_a.getIterArgsNext())
-          merged_iter_args_next.push_back(kernel_mapping_a.lookupOrDefault(v));
-        for (Value v : yield_a.getResults())
-          merged_results.push_back(kernel_mapping_a.lookupOrDefault(v));
-      }
-      if (auto yield_b = dyn_cast<neura::YieldOp>(
-              cloned_kernel_b.getBody().front().getTerminator())) {
-        for (Value v : yield_b.getIterArgsNext())
-          merged_iter_args_next.push_back(kernel_mapping_b.lookupOrDefault(v));
-        for (Value v : yield_b.getResults())
-          merged_results.push_back(kernel_mapping_b.lookupOrDefault(v));
-      }
+      auto appendKernelYield = [&](neura::KernelOp k, IRMapping &km) {
+        if (auto yield_op =
+                dyn_cast<neura::YieldOp>(k.getBody().front().getTerminator())) {
+          for (Value value : yield_op.getIterArgsNext()) {
+            merged_iter_args_next.push_back(km.lookupOrDefault(value));
+          }
+          for (Value value : yield_op.getResults()) {
+            merged_results.push_back(km.lookupOrDefault(value));
+          }
+        }
+      };
+      appendKernelYield(cloned_kernel_a, kernel_mapping_a);
+      appendKernelYield(cloned_kernel_b, kernel_mapping_b);
 
-      // Creates the combined neura.yield and preserves yield_type from
-      // kernel_a.
       auto fused_yield = kb.create<neura::YieldOp>(
           task_a.getLoc(), merged_iter_args_next, merged_results);
       if (auto yield_a = dyn_cast<neura::YieldOp>(
               cloned_kernel_a.getBody().front().getTerminator())) {
-        if (auto attr = yield_a->getAttr("yield_type"))
+        if (auto attr = yield_a->getAttr("yield_type")) {
           fused_yield->setAttr("yield_type", attr);
-      }
-    }
-
-    // Replaces uses of cloned kernels with fused kernel results, then erases.
-    {
-      unsigned result_idx = 0;
-      for (unsigned i = 0; i < cloned_kernel_a.getNumResults(); ++i) {
-        cloned_kernel_a.getResult(i).replaceAllUsesWith(
-            fused_kernel.getResult(result_idx++));
-      }
-      for (unsigned i = 0; i < cloned_kernel_b.getNumResults(); ++i) {
-        cloned_kernel_b.getResult(i).replaceAllUsesWith(
-            fused_kernel.getResult(result_idx++));
-      }
-      cloned_kernel_a.erase();
-      cloned_kernel_b.erase();
-    }
-
-    // Builds and inserts the merged taskflow.yield.
-    {
-      // Read outputs pass through the entry block's read-memref args.
-      SmallVector<Value> yield_reads;
-      for (size_t i = 0; i < merged_read_memrefs.size(); ++i) {
-        yield_reads.push_back(entry_block->getArgument(i));
-      }
-
-      // Writes outputs pass through the entry block's write-memref args.
-      SmallVector<Value> yield_writes;
-      for (size_t i = 0; i < merged_write_memrefs.size(); ++i) {
-        yield_writes.push_back(
-            entry_block->getArgument(merged_read_memrefs.size() + i));
-      }
-
-      // Value outputs come from the fused kernel's results.
-      SmallVector<Value> yield_values;
-      unsigned val_idx = 0;
-      for (unsigned i = 0; i < task_a.getValueOutputs().size(); ++i)
-        yield_values.push_back(fused_kernel.getResult(val_idx++));
-      for (unsigned i = 0; i < task_b.getValueOutputs().size(); ++i)
-        yield_values.push_back(fused_kernel.getResult(val_idx++));
-
-      // Erases auto-inserted yield and creates the merged one.
-      if (!entry_block->empty()) {
-        if (auto existing_yield =
-                dyn_cast<TaskflowYieldOp>(entry_block->back())) {
-          existing_yield.erase();
         }
       }
-      OpBuilder tb = OpBuilder::atBlockEnd(entry_block);
-      tb.create<TaskflowYieldOp>(fused_task.getLoc(), yield_reads, yield_writes,
-                                 yield_values);
     }
 
-    // Step 6: Sets fused trip_count (max of both independent tasks).
+    // Build the merged `taskflow.yield` from each source task's mapped yield
+    // operands before replacing `cloned_kernel_a`/`cloned_kernel_b` results, so
+    // kernel-produced values retarget to `fused_kernel` automatically.
+    SmallVector<Value> yield_values;
+    for (Value value : task_a.getYieldOp().getResults()) {
+      yield_values.push_back(mapping_a.lookupOrDefault(value));
+    }
+    for (Value value : task_b.getYieldOp().getResults()) {
+      yield_values.push_back(mapping_b.lookupOrDefault(value));
+    }
+    OpBuilder::atBlockEnd(entry_block)
+        .create<TaskflowYieldOp>(fused_task.getLoc(), yield_values);
+
+    unsigned result_idx = 0;
+    for (neura::KernelOp k : {cloned_kernel_a, cloned_kernel_b}) {
+      for (unsigned i = 0; i < k.getNumResults(); ++i) {
+        k.getResult(i).replaceAllUsesWith(
+            fused_kernel.getResult(result_idx++));
+      }
+      k.erase();
+    }
+
     int64_t fused_trip = std::max(node_a->trip_count, node_b->trip_count);
     fused_task->setAttr("trip_count",
                         OpBuilder(fused_task).getI64IntegerAttr(fused_trip));
 
-    // Profiles the fused task to obtain its compiled_ii and steps.
     {
       TaskGraphNode fused_node(/*id=*/0, fused_task);
       fused_node.trip_count = fused_trip;
       profile_fn(&fused_node, fused_task);
-      {
-        OpBuilder b(fused_task);
-        MLIRContext *ctx = fused_task->getContext();
-        SmallVector<NamedAttribute, 1> profile_attrs;
-        profile_attrs.push_back(
-            NamedAttribute(StringAttr::get(ctx, "duration"),
-                           b.getI32IntegerAttr(fused_node.steps)));
-        fused_task->setAttr("profile_info",
-                            DictionaryAttr::get(ctx, profile_attrs));
-        fused_task->setAttr("compiled_ii", b.getI64IntegerAttr(fused_node.ii));
-      }
+      OpBuilder b(fused_task);
+      MLIRContext *ctx = fused_task->getContext();
+      SmallVector<NamedAttribute, 1> profile_attrs{
+          NamedAttribute(StringAttr::get(ctx, "duration"),
+                         b.getI32IntegerAttr(fused_node.steps))};
+      fused_task->setAttr("profile_info",
+                          DictionaryAttr::get(ctx, profile_attrs));
+      fused_task->setAttr("compiled_ii", b.getI64IntegerAttr(fused_node.ii));
     }
 
-    // Step 7: Replaces uses of original tasks' results.
-    // Value outputs are ordered: task_a's value outputs first, then task_b's.
-    unsigned val_offset_a = 0;
-    unsigned val_offset_b = task_a.getValueOutputs().size();
-    replaceTaskResults(task_a, fused_task, merged_read_memrefs,
-                       merged_write_memrefs, val_offset_a);
-    replaceTaskResults(task_b, fused_task, merged_read_memrefs,
-                       merged_write_memrefs, val_offset_b);
-
-    // Step 8: Erases original tasks.
-    // Verifies no remaining uses before erasing.
-    auto verifyNoUses = [](TaskflowTaskOp task, StringRef label) {
-      for (Value result : task->getResults()) {
-        if (!result.use_empty()) {
-          llvm::errs() << "[performFusion] ERROR: " << label << " result #"
-                       << cast<OpResult>(result).getResultNumber()
-                       << " still has uses:\n";
-          for (auto &use : result.getUses()) {
-            llvm::errs() << "  used by: ";
-            use.getOwner()->print(llvm::errs());
-            llvm::errs() << "\n";
-          }
-        }
-      }
-    };
-    verifyNoUses(task_a, "task_a");
-    verifyNoUses(task_b, "task_b");
+    replaceTaskResults(task_a, fused_task, /*offset=*/0);
+    replaceTaskResults(task_b, fused_task, task_a.getResults().size());
     task_a.erase();
     task_b.erase();
-
     return true;
   }
 
-  // Finds the index of a value in a list.
-  unsigned findOperandIndex(const SmallVector<Value> &list, Value v) {
-    for (unsigned i = 0; i < list.size(); ++i) {
-      if (list[i] == v)
-        return i;
-    }
-    llvm_unreachable("Value not found in operand list");
-  }
-
-  // Replaces results of an original task with corresponding results from the
-  // fused task. Handles both write outputs (memrefs) and value outputs
-  // (reductions, iter_args).
   void replaceTaskResults(TaskflowTaskOp orig_task, TaskflowTaskOp fused_task,
-                          const SmallVector<Value> &merged_read_memrefs,
-                          const SmallVector<Value> &merged_write_memrefs,
                           unsigned value_output_offset) {
-    // Read outputs: maps by matching the original read memref to its
-    // position in the merged read memrefs list.
-    for (unsigned i = 0; i < orig_task.getDoneReads().size(); ++i) {
-      Value orig_result = orig_task.getDoneReads()[i];
-      Value orig_read = orig_task.getWillReads()[i];
-      unsigned fused_idx = findOperandIndex(merged_read_memrefs, orig_read);
-      orig_result.replaceAllUsesWith(fused_task.getDoneReads()[fused_idx]);
-    }
-    // Writes outputs: maps by matching the original write memref to its
-    // position in the merged write memrefs list.
-    for (unsigned i = 0; i < orig_task.getDoneWrites().size(); ++i) {
-      Value orig_result = orig_task.getDoneWrites()[i];
-      Value orig_write = orig_task.getWillWrites()[i];
-      unsigned fused_idx = findOperandIndex(merged_write_memrefs, orig_write);
-      orig_result.replaceAllUsesWith(fused_task.getDoneWrites()[fused_idx]);
-    }
-    // Value outputs: each original task's value_output[i] maps to
-    // fused_task.getValueOutputs()[value_output_offset + i].
-    for (unsigned i = 0; i < orig_task.getValueOutputs().size(); ++i) {
-      Value orig_val = orig_task.getValueOutputs()[i];
-      orig_val.replaceAllUsesWith(
-          fused_task.getValueOutputs()[value_output_offset + i]);
+    for (unsigned i = 0; i < orig_task.getResults().size(); ++i) {
+      orig_task.getResults()[i].replaceAllUsesWith(
+          fused_task.getResults()[value_output_offset + i]);
     }
   }
 };
@@ -1701,12 +1629,16 @@ struct ResourceAwareTaskOptimizationPass
 
   void runOnOperation() override {
     func::FuncOp func = getOperation();
+    if (!func.getBody().hasOneBlock()) {
+      return;
+    }
 
     bool use_analytical = (estimationMode.getValue() == "analytical");
 
-    llvm::errs() << "=== ResourceAwareTaskOptimization on " << func.getName()
-                 << " (estimation-mode=" << estimationMode.getValue()
-                 << ") ===\n";
+    LLVM_DEBUG(llvm::dbgs()
+               << "=== ResourceAwareTaskOptimization on " << func.getName()
+               << " (estimation-mode=" << estimationMode.getValue()
+               << ") ===\n");
 
     constexpr int kMaxOuterIterations = 10;
 
@@ -1726,14 +1658,17 @@ struct ResourceAwareTaskOptimizationPass
              "Number of tasks exceeds 4x4 CGRA grid capacity! "
              "Reduce task count via streaming fusion or increase grid size.");
 
-      llvm::errs() << "[ResourceAware] Iteration " << outer << ": " << num_tasks
-                   << " tasks\n";
-      for (auto &node : graph.nodes) {
-        llvm::errs() << "  Task " << node->id << " (" << node->op.getTaskName()
-                     << "): trip_count=" << node->trip_count
-                     << ", cgra_count=" << node->cgra_count
-                     << ", est_latency=" << node->estimatedLatency() << "\n";
-      }
+      LLVM_DEBUG({
+        llvm::dbgs() << "[ResourceAware] Iteration " << outer << ": "
+                     << num_tasks << " tasks\n";
+        for (auto &node : graph.nodes) {
+          llvm::dbgs() << "  Task " << node->id << " ("
+                       << node->op.getTaskName()
+                       << "): trip_count=" << node->trip_count
+                       << ", cgra_count=" << node->cgra_count
+                       << ", est_latency=" << node->estimatedLatency() << "\n";
+        }
+      });
 
       // Phase 1: Utilization Fusion.
       // Fuses independent tasks to free up CGRA budget for balance.
@@ -1745,10 +1680,10 @@ struct ResourceAwareTaskOptimizationPass
                                                  TaskflowTaskOp task) {
         graph.profileTask(node, task, /*skip_mapper=*/use_analytical);
       };
-      bool fuse_changed = fuser.fuse(func, graph, profile_fn);
+      bool fuse_changed = fuser.fuse(graph, profile_fn);
 
-      llvm::errs() << "[ResourceAware] After fusion: total_cgras="
-                   << graph.getTotalAllocatedCGRAs() << "\n";
+      LLVM_DEBUG(llvm::dbgs() << "[ResourceAware] After fusion: total_cgras="
+                              << graph.getTotalAllocatedCGRAs() << "\n");
 
       // Rebuilds graph after fusion (tasks may have been erased/created).
       if (fuse_changed) {

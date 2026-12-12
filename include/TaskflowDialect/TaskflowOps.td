@@ -88,34 +88,6 @@ def TaskflowTaskOp
   let hasCustomAssemblyFormat = 1;
   let hasVerifier = 1;
 
-  let builders = [
-      // Temporary compatibility builders until downstream passes migrate to
-      // ins/outs in follow-up PRs.
-      OpBuilder<(ins "TypeRange":$read_outputs, "TypeRange":$write_outputs,
-                     "TypeRange":$value_outputs, "ValueRange":$read_inputs,
-                     "ValueRange":$write_inputs, "ValueRange":$value_inputs,
-                     "StringAttr":$task_name,
-                     "ValueRange":$original_read_memrefs,
-                     "ValueRange":$original_write_memrefs), [{
-    llvm::SmallVector<mlir::Value> combined_ins(read_inputs.begin(),
-                                                read_inputs.end());
-    combined_ins.append(value_inputs.begin(), value_inputs.end());
-    build($_builder, $_state, value_outputs, combined_ins, write_inputs,
-          task_name);
-    }]>,
-      OpBuilder<(ins "TypeRange":$read_outputs, "TypeRange":$write_outputs,
-                     "TypeRange":$value_outputs, "ValueRange":$read_inputs,
-                     "ValueRange":$write_inputs, "ValueRange":$value_inputs,
-                     "StringRef":$task_name,
-                     "ValueRange":$original_read_memrefs,
-                     "ValueRange":$original_write_memrefs), [{
-    llvm::SmallVector<mlir::Value> combined_ins(read_inputs.begin(),
-                                                read_inputs.end());
-    combined_ins.append(value_inputs.begin(), value_inputs.end());
-    build($_builder, $_state, value_outputs, combined_ins, write_inputs,
-          task_name);
-    }]>];
-
   let extraClassDeclaration = [{
     /// Returns true if any input, result, or entry block argument has a tensor
     /// type.
@@ -148,19 +120,6 @@ def TaskflowTaskOp
     /// Returns the terminator taskflow.yield op of this task body, or null
     /// if the body is empty or does not terminate with taskflow.yield.
     TaskflowYieldOp getYieldOp();
-
-    /// Temporary compatibility accessors until downstream passes migrate to
-    /// ins/outs in follow-up PRs.
-    llvm::SmallVector<mlir::Value> getValueInputs() {
-      return getNonMemRefInputs();
-    }
-    mlir::OperandRange getWillReads() { return getInputs(); }
-    mlir::OperandRange getWillWrites() { return getOutputs(); }
-    mlir::OperandRange getOriginalReadMemrefs() { return getInputs(); }
-    mlir::OperandRange getOriginalWriteMemrefs() { return getOutputs(); }
-    mlir::ResultRange getDoneReads() { return getResults().slice(0, 0); }
-    mlir::ResultRange getDoneWrites() { return getResults().slice(0, 0); }
-    mlir::ResultRange getValueOutputs() { return getResults(); }
   }];
 }
 
@@ -190,21 +149,7 @@ def TaskflowYieldOp
   let builders = [
       OpBuilder<(ins), [{
     build($_builder, $_state, ValueRange{});
-    }]>,
-      // Temporary compatibility builder until downstream passes migrate to
-      // ins/outs in follow-up PRs.
-      OpBuilder<(ins "ValueRange":$done_reads, "ValueRange":$done_writes,
-                     "ValueRange":$value_results), [{
-    build($_builder, $_state, value_results);
     }]>];
-
-  let extraClassDeclaration = [{
-    /// Temporary compatibility accessors until downstream passes migrate to
-    /// ins/outs in follow-up PRs.
-    mlir::OperandRange getDoneReads() { return getResults().slice(0, 0); }
-    mlir::OperandRange getDoneWrites() { return getResults().slice(0, 0); }
-    mlir::OperandRange getValueResults() { return getResults(); }
-  }];
 }
 
 // Defines the data dependency edge operation that carries data dependencies
