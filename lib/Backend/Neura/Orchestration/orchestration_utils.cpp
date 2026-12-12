@@ -6,6 +6,7 @@
 #include "llvm/ADT/DenseMap.h"
 #include "llvm/ADT/DenseSet.h"
 #include "llvm/ADT/STLExtras.h"
+#include "llvm/ADT/SetVector.h"
 #include "llvm/ADT/SmallVector.h"
 #include "llvm/Support/raw_ostream.h"
 
@@ -23,6 +24,58 @@ using llvm::SmallVector;
 
 namespace mlir {
 namespace taskflow {
+
+// Extracts producer -> consumer dependency edges across tasks within a block.
+//
+// In post-bufferized IR, tasks write into physical `outs(...)` buffers without
+// returning memref SSA values, so `%buf.getDefiningOp()` points to the buffer
+// allocation rather than the writer task. This helper recovers edges from:
+//   1. Direct SSA value edges (scalar/tensor task results).
+//   2. RAW buffer edges (`outs(%buf)` of a producer -> `ins(%buf)` of a
+//      downstream consumer).
+//
+// Example:
+//   %buf = memref.alloc() : memref<16xf32>
+//   taskflow.task @Task_0 ins(%a)   outs(%buf)  // produces %buf
+//   taskflow.task @Task_1 ins(%buf) outs(%out1) // RAW edge: Task_0 -> Task_1
+SmallVector<std::pair<TaskflowTaskOp, TaskflowTaskOp>>
+collectBlockTaskDependencies(Block &block) {
+  llvm::SetVector<std::pair<Operation *, Operation *>> unique_edges;
+  llvm::DenseMap<Value, TaskflowTaskOp> latest_writer;
+
+  auto add_edge = [&](TaskflowTaskOp producer, TaskflowTaskOp consumer) {
+    if (producer && consumer && producer != consumer) {
+      unique_edges.insert({producer.getOperation(), consumer.getOperation()});
+    }
+  };
+
+  for (Operation &op : block) {
+    auto task = dyn_cast<TaskflowTaskOp>(&op);
+    if (!task) {
+      continue;
+    }
+    for (Value operand : task->getOperands()) {
+      if (auto producer = operand.getDefiningOp<TaskflowTaskOp>()) {
+        add_edge(producer, task);
+      }
+    }
+    for (Value mem : task.getReadMemRefs()) {
+      if (auto writer = latest_writer.lookup(mem)) {
+        add_edge(writer, task);
+      }
+    }
+    for (Value mem : task.getOutputs()) {
+      latest_writer[mem] = task;
+    }
+  }
+
+  SmallVector<std::pair<TaskflowTaskOp, TaskflowTaskOp>> result;
+  result.reserve(unique_edges.size());
+  for (auto [p, c] : unique_edges) {
+    result.emplace_back(cast<TaskflowTaskOp>(p), cast<TaskflowTaskOp>(c));
+  }
+  return result;
+}
 
 // Internal helpers
 
@@ -256,34 +309,29 @@ public:
       task_nodes.push_back(std::move(node));
     });
 
-    // Phase 2: Creates MemoryNodes using ORIGINAL memrefs (canonical identity).
-    // Uses original_read_memrefs / original_write_memrefs so that aliased
-    // memories (created by streaming-fusion) share the same MemoryNode.
+    // Phase 2: Creates MemoryNodes from the physical memrefs in `ins` / `outs`.
     for (auto &t_node : task_nodes) {
-      // Uses original_read_memrefs for canonical memory identity.
-      for (Value orig_memref : t_node->op.getOriginalReadMemrefs()) {
-        MemoryNode *m_node = getOrCreateMemoryNode(orig_memref);
+      for (Value read_memref : t_node->op.getReadMemRefs()) {
+        MemoryNode *m_node = getOrCreateMemoryNode(read_memref);
         t_node->read_memrefs.push_back(m_node);
         m_node->readers.push_back(t_node.get());
       }
-      // Uses original_write_memrefs for canonical memory identity.
-      for (Value orig_memref : t_node->op.getOriginalWriteMemrefs()) {
-        MemoryNode *m_node = getOrCreateMemoryNode(orig_memref);
+      for (Value write_memref : t_node->op.getOutputs()) {
+        MemoryNode *m_node = getOrCreateMemoryNode(write_memref);
         t_node->write_memrefs.push_back(m_node);
         m_node->writers.push_back(t_node.get());
       }
     }
 
-    // Phase 3: Build explicit task dependency edges. Keep scalar/value SSA
-    // dependencies visible through value_inputs, and also scan all operands to
-    // catch taskflow dependency_read_in/dependency_write_in token edges.
-    for (auto &consumer_node : task_nodes) {
-      for (Value value_input : consumer_node->op.getValueInputs()) {
-        addProducerDependency(value_input, consumer_node.get());
-      }
-
-      for (Value operand : consumer_node->op->getOperands()) {
-        addProducerDependency(operand, consumer_node.get());
+    // Phase 3: Builds SSA value and `outs` -> `ins` RAW dependency edges.
+    for (Block &block : func.getBlocks()) {
+      for (auto [producer_op, consumer_op] :
+           collectBlockTaskDependencies(block)) {
+        auto *producer = op_to_node.lookup(producer_op.getOperation());
+        auto *consumer = op_to_node.lookup(consumer_op.getOperation());
+        if (producer && consumer) {
+          addDependencyEdge(producer, consumer);
+        }
       }
     }
   }

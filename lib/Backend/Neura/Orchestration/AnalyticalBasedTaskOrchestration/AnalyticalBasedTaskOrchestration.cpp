@@ -322,20 +322,10 @@ AnalyticalBasedTaskOrchestration::computeRoutingCriticalPathPriority(
     (void)successors[task.getOperation()];
   }
 
-  for (TaskflowTaskOp consumer : tasks) {
-    Operation *consumer_op = consumer.getOperation();
-    // Adds an edge from the Taskflow task defining the value to this consumer.
-    auto add_producer_from_value = [&](Value value) {
-      if (auto producer = value.getDefiningOp<TaskflowTaskOp>()) {
-        addDependencyEdge(successors, producer.getOperation(), consumer_op);
-      }
-    };
-
-    for (Value value_input : consumer.getValueInputs()) {
-      add_producer_from_value(value_input);
-    }
-    for (Value operand : consumer->getOperands()) {
-      add_producer_from_value(operand);
+  for (Block &block : func.getBlocks()) {
+    for (auto [producer, consumer] : collectBlockTaskDependencies(block)) {
+      addDependencyEdge(successors, producer.getOperation(),
+                        consumer.getOperation());
     }
   }
 
