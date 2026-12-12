@@ -14,11 +14,13 @@ add_mlir_library(MLIRAmoebaNeuraOptimizations
   MLIRNeura
   MLIRNeuraTransforms
   MLIRNeuraConversion
+  MLIRCallInterfaces
   MLIRIR
-  MLIRParser
   MLIRPass
+  MLIRSideEffectInterfaces
   MLIRSupport
   MLIRTransforms
+  MLIRViewLikeInterface
   ${dialect_libs}
   LLVMSupport
 )
