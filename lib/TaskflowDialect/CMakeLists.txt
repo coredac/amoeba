@@ -8,9 +8,11 @@ add_mlir_dialect_library(MLIRTaskflow
         MLIRTaskflowTransformsIncGen
 
         LINK_LIBS PUBLIC
+        MLIRBufferizationTransforms
         MLIRIR
         MLIRMemRefDialect
         MLIRSupport
+        MLIRTransforms
         MLIRInferTypeOpInterface
         MLIRViewLikeInterface
 )
