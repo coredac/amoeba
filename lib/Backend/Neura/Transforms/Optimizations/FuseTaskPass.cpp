@@ -12,6 +12,7 @@
 #include "NeuraDialect/Mapping/mapping_util.h"
 #include "NeuraDialect/NeuraOps.h"
 #include "NeuraDialect/NeuraPasses.h"
+#include "TaskflowDialect/Analysis/TaskflowDependencyAnalysis.h"
 #include "TaskflowDialect/TaskflowDialect.h"
 #include "TaskflowDialect/TaskflowOps.h"
 
@@ -59,7 +60,8 @@ static std::optional<int64_t> getConstantIntValue(Value val) {
   return std::nullopt;
 }
 
-// Extracts all TaskflowCounterOps from a task body in definition order.
+// Extracts all TaskflowCounterOps from counters_a task body in definition
+// order.
 static SmallVector<TaskflowCounterOp> extractCounterChain(TaskflowTaskOp task) {
   SmallVector<TaskflowCounterOp> chain;
   for (Operation &op : task.getBody().front()) {
@@ -109,7 +111,8 @@ static bool counterChainsMatch(ArrayRef<TaskflowCounterOp> counters_a,
   return true;
 }
 
-// Returns the unique TaskflowHyperblockOp in a task body, or nullptr otherwise.
+// Returns the unique TaskflowHyperblockOp in counters_a task body, or nullptr
+// otherwise.
 static TaskflowHyperblockOp findHyperblock(TaskflowTaskOp task) {
   TaskflowHyperblockOp result = nullptr;
   for (Operation &op : task.getBody().front()) {
@@ -161,103 +164,6 @@ static bool scfForBoundsMatch(scf::ForOp for_a, scf::ForOp for_b) {
 //===----------------------------------------------------------------------===//
 // Legality checks
 //===----------------------------------------------------------------------===//
-
-// Peels view and cast operations back to the underlying root memref value.
-static Value getBaseMemRef(Value value) {
-  llvm::SmallPtrSet<Value, 4> seen;
-  while (value && seen.insert(value).second) {
-    if (auto view = value.getDefiningOp<ViewLikeOpInterface>()) {
-      value = view.getViewSource();
-      continue;
-    }
-    if (auto cast_op = value.getDefiningOp<memref::CastOp>()) {
-      value = cast_op.getSource();
-      continue;
-    }
-    break;
-  }
-  return value;
-}
-
-// Conservatively returns true if two memref values may refer to overlapping
-// underlying storage (through views/casts, globals, CFG phi args, or calls).
-static bool mayAliasMemRef(Value memref_a, Value memref_b) {
-  Value root_a = getBaseMemRef(memref_a);
-  Value root_b = getBaseMemRef(memref_b);
-  if (root_a == root_b) {
-    return true;
-  }
-  auto is_local_alloc = [](Value root) {
-    return isa_and_nonnull<memref::AllocOp, memref::AllocaOp>(
-        root.getDefiningOp());
-  };
-  auto is_func_entry_arg = [](Value root) {
-    auto arg = dyn_cast<BlockArgument>(root);
-    return arg && arg.getOwner()->isEntryBlock() &&
-           isa_and_nonnull<func::FuncOp>(arg.getOwner()->getParentOp());
-  };
-  auto global_a = root_a.getDefiningOp<memref::GetGlobalOp>();
-  auto global_b = root_b.getDefiningOp<memref::GetGlobalOp>();
-
-  // Fresh local allocations cannot overlap distinct allocs, globals, or
-  // function entry arguments, but may flow into CFG phi args or opaque ops.
-  if (is_local_alloc(root_a)) {
-    return !(is_local_alloc(root_b) || global_b || is_func_entry_arg(root_b));
-  }
-  if (is_local_alloc(root_b)) {
-    return !(is_local_alloc(root_a) || global_a || is_func_entry_arg(root_a));
-  }
-  if (global_a && global_b) {
-    return global_a.getName() == global_b.getName();
-  }
-  // Under the C-kernel non-aliasing buffer convention, distinct `func.func`
-  // entry arguments do not overlap each other, but a caller could still pass a
-  // global buffer as an entry argument (`global_a` vs `entry_arg` -> true).
-  if (is_func_entry_arg(root_a) && is_func_entry_arg(root_b)) {
-    return false;
-  }
-  return true;
-}
-
-// Returns true if `op` can touch arbitrary/unattributed memory (such as a call
-// or an op with unknown or value-unscoped memory effects).
-static bool hasUnscopedMemoryEffects(Operation *op) {
-  if (isa<CallOpInterface>(op)) {
-    return true;
-  }
-  if (auto mem_op = dyn_cast<MemoryEffectOpInterface>(op)) {
-    SmallVector<MemoryEffects::EffectInstance> effects;
-    mem_op.getEffects(effects);
-    for (const auto &effect : effects) {
-      if (!effect.getValue() &&
-          isa<MemoryEffects::Read, MemoryEffects::Write, MemoryEffects::Free>(
-              effect.getEffect())) {
-        return true;
-      }
-    }
-    return false;
-  }
-  return !op->hasTrait<OpTrait::HasRecursiveMemoryEffects>() && !isPure(op);
-}
-
-// Returns true if an `IsolatedFromAbove` task body internally accesses symbol
-// globals or executes calls / unscoped memory effects not visible on
-// `ins`/`outs`.
-static bool hasOpaqueTaskBodyEffects(TaskflowTaskOp task) {
-  bool opaque = false;
-  task.getBody().walk([&](Operation *op) {
-    if (isa<TaskflowTaskOp, TaskflowHyperblockOp, TaskflowCounterOp>(op) ||
-        op->hasTrait<OpTrait::IsTerminator>()) {
-      return WalkResult::advance();
-    }
-    if (isa<memref::GetGlobalOp>(op) || hasUnscopedMemoryEffects(op)) {
-      opaque = true;
-      return WalkResult::interrupt();
-    }
-    return WalkResult::advance();
-  });
-  return opaque;
-}
 
 // Returns true if `first_task` and `second_task` are post-bufferized tasks
 // without hidden

@@ -3,6 +3,7 @@
 
 #include "Backend/Neura/Orchestration/RoutingCriticalPathOrchestration/RoutingCriticalPathOrchestration.h"
 #include "Backend/Neura/Orchestration/orchestration_utils.h"
+#include "TaskflowDialect/Analysis/TaskflowDependencyAnalysis.h"
 #include "TaskflowDialect/TaskflowOps.h"
 #include "llvm/ADT/DenseMap.h"
 #include "llvm/ADT/STLExtras.h"
