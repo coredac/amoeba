@@ -53,7 +53,8 @@ def ConvertCopyToAffineLoops
   let constructor = "mlir::createConvertCopyToAffineLoopsPass()";
   let dependentDialects = ["mlir::affine::AffineDialect",
                            "mlir::memref::MemRefDialect",
-                           "mlir::func::FuncDialect"];
+                           "mlir::func::FuncDialect",
+                           "mlir::taskflow::TaskflowDialect"];
 }
 
 #endif // AMOEBA_CONVERSION_PASSES_TD

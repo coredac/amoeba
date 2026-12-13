@@ -26,6 +26,8 @@
 // Classification rules for a bound value inside the task body:
 //   arith.constant                             → constant_bound
 //   affine.apply                               → recurse through operands
+//   memref.dim on task entry memref arg        → constant_bound (static dim) or
+//                                                outer-memref / index bound class
 //   block arg mapping to an outer value:
 //     func.func argument                       → symbol_bound
 //     memref.dim / function-scope arithmetic   → symbol_bound
@@ -128,6 +130,36 @@ static BoundKind classifyCounterBoundValue(Value v, TaskflowTaskOp task_op) {
         k = worstCase(k, classifyCounterBoundValue(operand, task_op));
       }
       return k;
+    }
+    // memref.dim on a task entry block argument reads a dimension of an outer
+    // memref whose shape is fixed before the task launches (symbol-bound).
+    if (auto dim_op = dyn_cast<memref::DimOp>(def)) {
+      Value src = dim_op.getSource();
+      while (auto cast_op = src.getDefiningOp<memref::CastOp>()) {
+        src = cast_op.getSource();
+      }
+      if (auto block_arg = dyn_cast<BlockArgument>(src)) {
+        if (block_arg.getOwner() == &task_op.getBody().front()) {
+          BoundKind idx_kind =
+              classifyCounterBoundValue(dim_op.getIndex(), task_op);
+          if (idx_kind == BoundKind::DynamicBound) {
+            return BoundKind::DynamicBound;
+          }
+          if (auto memref_type = dyn_cast<MemRefType>(src.getType())) {
+            if (std::optional<int64_t> dim_idx = dim_op.getConstantIndex()) {
+              if (*dim_idx >= 0 && *dim_idx < memref_type.getRank() &&
+                  !memref_type.isDynamicDim(*dim_idx)) {
+                return BoundKind::ConstantBound;
+              }
+            }
+          }
+          unsigned arg_idx = block_arg.getArgNumber();
+          assert(arg_idx < task_op->getNumOperands() &&
+                 "memref.dim block arg index out of range of task operands");
+          Value outer_memref = task_op->getOperand(arg_idx);
+          return worstCase(classifyOuterValue(outer_memref), idx_kind);
+        }
+      }
     }
     return BoundKind::DynamicBound;
   }

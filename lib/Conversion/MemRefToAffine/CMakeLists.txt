@@ -8,6 +8,7 @@ add_mlir_conversion_library(MLIRMemRefToAffinePass
   MLIRAmoebaConversionIncGen
 
   LINK_LIBS PUBLIC
+  MLIRTaskflow
   MLIRIR
   MLIRPass
   MLIRSupport
