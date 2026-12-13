@@ -108,21 +108,29 @@ def OrchestrateTasksOnAccelerators
 def ResourceAwareTaskOptimization
     : Pass<"resource-aware-task-optimization", "func::FuncOp"> {
   let summary =
-      "Optimize Taskflow resource allocation for the Neura CGRA backend";
+      "Allocate spatial CGRA resources to critical-path Taskflow bottlenecks";
   let description = [{
-    Balances pipeline latency and fuses independent tasks for Neura CGRA
-    utilization. Compiled estimation runs the Neura lowering and mapping
-    flow; analytical estimation uses ResMII/RecMII estimates.
+    Balances multi-CGRA pipeline latency by assigning additional CGRA spatial
+    shapes to critical-path bottleneck tasks on lowered Neura kernels. Compiled
+    estimation runs the Neura lowering and mapping flow; analytical estimation
+    uses ResMII and RecMII estimates.
   }];
-  let options = [Option<
-      "estimationMode", "estimation-mode", "std::string",
-      /*default=*/"\"compiled\"",
-      "Profiling mode: 'compiled' runs Neura lowering and mapping; "
-      "'analytical' uses ResMII/RecMII estimates.">];
+  let options = [
+    Option<"estimationMode", "estimation-mode", "std::string",
+           /*default=*/"\"compiled\"",
+           "Profiling mode: 'compiled' runs Neura lowering and mapping; "
+           "'analytical' uses ResMII and RecMII estimates.">,
+    Option<"balanceSkipMapper", "balance-skip-mapper", "bool",
+           /*default=*/"true",
+           "Skip full Neura mapper during iterative balance probes and use "
+           "analytical ResMII and RecMII estimates.">
+  ];
   let constructor =
       "::mlir::amoeba::neura::createResourceAwareTaskOptimizationPass()";
-  let dependentDialects = ["mlir::affine::AffineDialect",
-                           "mlir::func::FuncDialect"];
+  let dependentDialects = ["mlir::func::FuncDialect",
+                           "mlir::memref::MemRefDialect",
+                           "mlir::neura::NeuraDialect",
+                           "mlir::taskflow::TaskflowDialect"];
 }
 
 #endif // AMOEBA_BACKEND_NEURA_PASSES_TD

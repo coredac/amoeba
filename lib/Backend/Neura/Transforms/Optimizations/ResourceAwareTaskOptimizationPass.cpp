@@ -1,21 +1,16 @@
-//===- ResourceAwareTaskOptimizationPass.cpp - Pipeline Balance & Fusion --===//
-// This pass performs two-phase optimization on the task graph:
-// 1. Utilization Fusion: merges independent (no-edge) tasks, selecting pairs
-//    that minimize |trip_count_a - trip_count_b| for balanced utilization.
-// 2. Pipeline Balance: allocates extra CGRAs to critical-path bottleneck tasks.
-//    More CGRAs combine tile arrays into larger arrays for mapping, potentially
-//    lowering compiled_ii.  Latency model: II * (trip_count - 1) + steps.
+//===- ResourceAwareTaskOptimizationPass.cpp - CGRA Spatial Balancing -----===//
 //
-// Targets a 4x4 CGRA grid (16 CGRAs total).  Each task may use up to 4 CGRAs.
-// Supported per-task shapes: rect (1×1..4×1/1×4/2×2), L (3 or 4 CGRAs), T (4
-// CGRAs). Compiled_ii must come from the downstream pipeline (asserts on
-// failure).
+// Allocates spatial CGRA shapes (`1x1`, `1x2`, `2x1`, `2x2`, L, T; up to 4
+// CGRAs per task) across a `4x4` CGRA grid (16 CGRAs total) to critical-path
+// bottleneck tasks on lowered `neura.kernel` Taskflow graphs using pipeline
+// latency `II * (trip_count - 1) + steps`. Task-level fusion runs earlier on
+// pre-bufferized tensor Taskflow IR via `--fuse-task` / `--fuse-tensor-taskflow`.
 //
 //===----------------------------------------------------------------------===//
 
+#include "Backend/Neura/NeuraBackendPasses.h"
 #include "TaskflowDialect/TaskflowDialect.h"
 #include "TaskflowDialect/TaskflowOps.h"
-#include "Backend/Neura/NeuraBackendPasses.h"
 
 #include "NeuraDialect/Architecture/Architecture.h"
 #include "NeuraDialect/Mapping/mapping_util.h"
@@ -29,19 +24,126 @@
 #include "mlir/IR/Builders.h"
 #include "mlir/IR/BuiltinOps.h"
 #include "mlir/IR/IRMapping.h"
+#include "mlir/Interfaces/FunctionInterfaces.h"
+#include "mlir/Interfaces/ViewLikeInterface.h"
 #include "mlir/Pass/Pass.h"
 #include "mlir/Pass/PassManager.h"
 #include "llvm/ADT/DenseMap.h"
 #include "llvm/ADT/SmallVector.h"
+#include "llvm/Support/Debug.h"
 #include "llvm/Support/raw_ostream.h"
 
 #include <algorithm>
 #include <set>
 
+#define DEBUG_TYPE "neura-resource-opt"
+
+namespace mlir::amoeba::neura {
+#define GEN_PASS_DEF_RESOURCEAWARETASKOPTIMIZATION
+#include "Backend/Neura/NeuraBackendPasses.h.inc"
+} // namespace mlir::amoeba::neura
+
 using namespace mlir;
 using namespace mlir::taskflow;
 
 namespace {
+
+// Peels view-like and memref cast chains back to the underlying root buffer.
+static Value peelMemRefRootBuffer(Value memref_value) {
+  Value current_val = memref_value;
+  while (current_val) {
+    if (auto view_op = current_val.getDefiningOp<ViewLikeOpInterface>()) {
+      current_val = view_op.getViewSource();
+      continue;
+    }
+    if (auto cast_op = current_val.getDefiningOp<memref::CastOp>()) {
+      current_val = cast_op.getSource();
+      continue;
+    }
+    if (auto reinterpret_op =
+            current_val.getDefiningOp<memref::ReinterpretCastOp>()) {
+      current_val = reinterpret_op.getSource();
+      continue;
+    }
+    break;
+  }
+  return current_val;
+}
+
+static bool isFreshLocalAllocation(Value root_buffer) {
+  return isa_and_nonnull<memref::AllocOp, memref::AllocaOp>(
+      root_buffer.getDefiningOp());
+}
+
+static bool isFunctionEntryArgument(Value root_buffer) {
+  auto block_arg = dyn_cast<BlockArgument>(root_buffer);
+  return block_arg && block_arg.getOwner()->isEntryBlock() &&
+         isa_and_nonnull<FunctionOpInterface>(
+             block_arg.getOwner()->getParentOp());
+}
+
+// Returns false only when two post-bufferized memref roots are provably
+// disjoint: distinct fresh local allocations, distinct `memref.get_global`
+// symbols, a fresh local allocation vs. a global, or a fresh local allocation
+// vs. a caller-supplied function entry argument. All other pairs (such as
+// `memref.get_global` vs. a function argument that might alias that global, or
+// two unannotated function arguments) conservatively may alias.
+static bool mayAliasPostBufferizeMemRef(Value first_memref,
+                                        Value second_memref) {
+  if (!isa<BaseMemRefType>(first_memref.getType()) ||
+      !isa<BaseMemRefType>(second_memref.getType())) {
+    return false;
+  }
+  Value first_root = peelMemRefRootBuffer(first_memref);
+  Value second_root = peelMemRefRootBuffer(second_memref);
+  if (first_root == second_root) {
+    return true;
+  }
+  bool first_local = isFreshLocalAllocation(first_root);
+  bool second_local = isFreshLocalAllocation(second_root);
+  if (first_local && second_local) {
+    return false;
+  }
+  auto first_global = first_root.getDefiningOp<memref::GetGlobalOp>();
+  auto second_global = second_root.getDefiningOp<memref::GetGlobalOp>();
+  if (first_global && second_global) {
+    return first_global.getName() == second_global.getName();
+  }
+  if ((first_local && (second_global || isFunctionEntryArgument(second_root))) ||
+      (second_local && (first_global || isFunctionEntryArgument(first_root)))) {
+    return false;
+  }
+  return true;
+}
+
+static bool tasksHaveOrderingDependency(TaskflowTaskOp earlier_task,
+                                        TaskflowTaskOp later_task) {
+  for (Value later_operand : later_task->getOperands()) {
+    if (later_operand.getDefiningOp() == earlier_task.getOperation()) {
+      return true;
+    }
+  }
+  for (Value earlier_write : earlier_task.getOutputs()) {
+    for (Value later_read : later_task.getInputs()) {
+      if (mayAliasPostBufferizeMemRef(earlier_write, later_read)) {
+        return true;
+      }
+    }
+    for (Value later_write : later_task.getOutputs()) {
+      if (mayAliasPostBufferizeMemRef(earlier_write, later_write)) {
+        return true;
+      }
+    }
+  }
+  for (Value earlier_read : earlier_task.getInputs()) {
+    for (Value later_write : later_task.getOutputs()) {
+      if (mayAliasPostBufferizeMemRef(earlier_read, later_write)) {
+        return true;
+      }
+    }
+  }
+  return false;
+}
 
 //===----------------------------------------------------------------------===//
 // Constants
@@ -233,10 +335,18 @@ public:
   SmallVector<std::unique_ptr<TaskGraphNode>> nodes;
   DenseMap<Operation *, TaskGraphNode *> op_to_node;
 
+  bool spans_multiple_blocks = false;
+
   void build(func::FuncOp func, bool skip_mapper = false) {
-    // 1. Creates TaskGraphNodes.
+    // 1. Creates TaskGraphNodes and tracks whether tasks reside in one block.
     size_t task_id = 0;
+    Block *unique_task_block = nullptr;
     func.walk([&](TaskflowTaskOp task) {
+      if (!unique_task_block) {
+        unique_task_block = task->getBlock();
+      } else if (unique_task_block != task->getBlock()) {
+        spans_multiple_blocks = true;
+      }
       auto node = std::make_unique<TaskGraphNode>(task_id++, task);
 
       // If the task already has profiling attributes (e.g., from fusion),
@@ -256,9 +366,12 @@ public:
       }
 
       // Overrides with explicit attributes if present.
-      if (auto profile = task->getAttrOfType<DictionaryAttr>("profile_info"))
-        if (auto dur = dyn_cast_or_null<IntegerAttr>(profile.get("duration")))
-          node->steps = dur.getInt();
+      if (auto profile = task->getAttrOfType<DictionaryAttr>("profile_info")) {
+        if (auto duration_attr =
+                dyn_cast_or_null<IntegerAttr>(profile.get("duration"))) {
+          node->steps = duration_attr.getInt();
+        }
+      }
       if (auto attr = task->getAttrOfType<IntegerAttr>("compiled_ii")) {
         node->ii = attr.getInt();
       }
@@ -270,73 +383,40 @@ public:
       nodes.push_back(std::move(node));
     });
 
-    // 2. Builds SSA edges (value dependencies between tasks).
-    for (auto &consumer : nodes) {
-      for (Value operand : consumer->op.getValueInputs()) {
-        if (auto producer_op = operand.getDefiningOp<TaskflowTaskOp>()) {
-          if (auto *producer = op_to_node[producer_op.getOperation()]) {
-            addEdge(producer, consumer.get());
+    // 2. Performs one unified per-block SSA + aliased ins/outs RAW/WAW/WAR scan.
+    if (!spans_multiple_blocks && unique_task_block) {
+      SmallVector<TaskflowTaskOp> block_tasks(
+          unique_task_block->getOps<TaskflowTaskOp>());
+      for (size_t earlier_idx = 0; earlier_idx < block_tasks.size();
+           ++earlier_idx) {
+        for (size_t later_idx = earlier_idx + 1; later_idx < block_tasks.size();
+             ++later_idx) {
+          if (tasksHaveOrderingDependency(block_tasks[earlier_idx],
+                                          block_tasks[later_idx])) {
+            TaskGraphNode *earlier_node =
+                op_to_node.lookup(block_tasks[earlier_idx].getOperation());
+            TaskGraphNode *later_node =
+                op_to_node.lookup(block_tasks[later_idx].getOperation());
+            if (earlier_node && later_node) {
+              addEdge(earlier_node, later_node);
+            }
           }
         }
       }
     }
 
-    // 3. Builds memory edges.
-    for (auto &consumer : nodes) {
-      // RAW: producer wrote a memref that this task reads.
-      for (Value memref : consumer->op.getWillReads()) {
-        if (auto producer_op = memref.getDefiningOp<TaskflowTaskOp>()) {
-          if (auto *producer = op_to_node[producer_op.getOperation()]) {
-            addEdge(producer, consumer.get());
-          }
-        }
+    LLVM_DEBUG({
+      llvm::dbgs() << "TaskDependencyGraph: " << nodes.size() << " tasks\n";
+      for (const auto &task_node : nodes) {
+        llvm::dbgs() << "  Task " << task_node->id << " ("
+                     << task_node->op.getTaskName()
+                     << "): trip_count=" << task_node->trip_count
+                     << ", ii=" << task_node->ii
+                     << ", steps=" << task_node->steps
+                     << ", preds=" << task_node->predecessors.size()
+                     << ", succs=" << task_node->successors.size() << "\n";
       }
-      // WAW/WAR: producer wrote or read a memref that this task writes.
-      for (Value memref : consumer->op.getWillWrites()) {
-        if (auto producer_op = memref.getDefiningOp<TaskflowTaskOp>()) {
-          if (auto *producer = op_to_node[producer_op.getOperation()]) {
-            addEdge(producer, consumer.get());
-          }
-        }
-      }
-    }
-
-    llvm::errs() << "TaskDependencyGraph: " << nodes.size() << " tasks\n";
-    for (auto &n : nodes) {
-      llvm::errs() << "  Task " << n->id << " (" << n->op.getTaskName().str()
-                   << "): trip_count=" << n->trip_count << ", ii=" << n->ii
-                   << ", steps=" << n->steps
-                   << ", preds=" << n->predecessors.size()
-                   << ", succs=" << n->successors.size() << "\n";
-    }
-  }
-
-  // Returns true if there is any (direct or transitive) dependency from
-  // source_node to dest_node.
-  bool hasDependency(TaskGraphNode *source_node,
-                     TaskGraphNode *dest_node) const {
-    if (source_node == dest_node)
-      return true;
-    DenseSet<TaskGraphNode *> visited;
-    SmallVector<TaskGraphNode *> worklist;
-    worklist.push_back(source_node);
-    while (!worklist.empty()) {
-      auto *current = worklist.pop_back_val();
-      if (current == dest_node)
-        return true;
-      if (!visited.insert(current).second)
-        continue;
-      for (auto *succ : current->successors) {
-        worklist.push_back(succ);
-      }
-    }
-    return false;
-  }
-
-  // Returns true if a and b are completely independent (no path in either
-  // direction).
-  bool areIndependent(TaskGraphNode *a, TaskGraphNode *b) const {
-    return !hasDependency(a, b) && !hasDependency(b, a);
+    });
   }
 
   // Returns total CGRAs allocated.
@@ -1017,11 +1097,13 @@ private:
     for (auto &node : graph.nodes) {
       if (ignored.count(node.get()))
         continue;
-      if (node->cgra_count >= node->trip_count)
+      if (node->cgra_count >= node->trip_count) {
         continue;
+      }
       // Per-task CGRA limit: no point trying to add more.
-      if (node->cgra_count >= kMaxCgrasPerTask)
+      if (node->cgra_count >= kMaxCgrasPerTask) {
         continue;
+      }
 
       int64_t depth_from = from_source_cache[node.get()];
       int64_t depth_to = to_sink_cache[node.get()];
@@ -1031,8 +1113,9 @@ private:
       int64_t slack = global_critical_path - depth_from - depth_to +
                       node->estimatedLatency();
 
-      if (slack != 0)
+      if (slack != 0) {
         continue; // Not on the critical path.
+      }
 
       if (node->estimatedLatency() > max_latency) {
         max_latency = node->estimatedLatency();
@@ -1044,915 +1127,77 @@ private:
 };
 
 //===----------------------------------------------------------------------===//
-// Utilization Fusion
-//===----------------------------------------------------------------------===//
-// Merges independent tasks (no edge in either direction) into a single task
-// to reduce total CGRA count.  Fusion candidates are chosen to minimize
-// |trip_count_a - trip_count_b| for balanced utilization.
-
-class UtilizationFuser {
-public:
-  using ProfileFn = std::function<void(TaskGraphNode *, TaskflowTaskOp)>;
-
-  // Runs utilization fusion. Returns true if any fusions occurred.
-  // Only performs ONE fusion per call — the caller should rebuild the graph
-  // and call again if more fusions are desired.
-  bool fuse(func::FuncOp func, TaskDependencyGraph &graph,
-            ProfileFn profile_fn) {
-    auto pair = findBestFusionCandidate(graph);
-    if (!pair) {
-      return false;
-    }
-
-    auto [node_a, node_b] = *pair;
-
-    llvm::errs() << "  Fuse: Task " << node_a->id << " ("
-                 << node_a->op.getTaskName().str() << ") + Task " << node_b->id
-                 << " (" << node_b->op.getTaskName().str() << ")\n";
-
-    return performFusion(func, node_a, node_b, graph, profile_fn);
-  }
-
-private:
-  // Finds the best pair of independent tasks to fuse.
-  // Selects the pair with the most balanced trip_count (minimizes
-  // |trip_count_a - trip_count_b|) to avoid wasting computation when
-  // the fused task executes both loop nests concurrently on the shared array.
-  std::optional<std::pair<TaskGraphNode *, TaskGraphNode *>>
-  findBestFusionCandidate(TaskDependencyGraph &graph) {
-    TaskGraphNode *best_a = nullptr;
-    TaskGraphNode *best_b = nullptr;
-    int64_t best_cost = INT64_MAX;
-
-    for (size_t i = 0; i < graph.nodes.size(); ++i) {
-      for (size_t j = i + 1; j < graph.nodes.size(); ++j) {
-        auto *a = graph.nodes[i].get();
-        auto *b = graph.nodes[j].get();
-
-        if (!graph.areIndependent(a, b)) {
-          continue;
-        }
-
-        // Fusion requires single-block task bodies (counter-mode tasks).
-        if (!a->op.getBody().hasOneBlock() || !b->op.getBody().hasOneBlock()) {
-          continue;
-        }
-
-        // Legality: checks no intermediate task depends on a or b.
-        if (!canSafelyFuse(a, b, graph)) {
-          continue;
-        }
-
-        // Utilization metric: minimize |trip_count_a - trip_count_b|.
-        // Balanced trip counts mean less wasted computation when fused
-        // tasks execute concurrently on the shared tile array.
-        int64_t cost = std::abs(a->trip_count - b->trip_count);
-        if (cost < best_cost) {
-          best_cost = cost;
-          best_a = a;
-          best_b = b;
-        }
-      }
-    }
-
-    if (!best_a || !best_b) {
-      return std::nullopt;
-    }
-    return std::make_pair(best_a, best_b);
-  }
-
-  // Checks whether fusing tasks a and b is safe w.r.t. dominance.
-  // Returns false if any other task positioned between a and b in the IR
-  // has a dependency (edge) on either a or b — because moving the fused
-  // task would break that intermediate dependency.
-  bool canSafelyFuse(TaskGraphNode *a, TaskGraphNode *b,
-                     TaskDependencyGraph &graph) {
-    auto *task_a = a->op.getOperation();
-    auto *task_b = b->op.getOperation();
-
-    if (task_a->getBlock() != task_b->getBlock())
-      return false;
-
-    // Ensures task_a is before task_b.
-    if (!task_a->isBeforeInBlock(task_b)) {
-      std::swap(task_a, task_b);
-      std::swap(a, b);
-    }
-
-    // Check: no other task between a and b should have an edge from/to a or b.
-    for (auto &node : graph.nodes) {
-      if (node.get() == a || node.get() == b)
-        continue;
-
-      auto *other_op = node->op.getOperation();
-      if (other_op->getBlock() != task_a->getBlock())
-        continue;
-
-      // Is this node between task_a and task_b?
-      if (task_a->isBeforeInBlock(other_op) &&
-          other_op->isBeforeInBlock(task_b)) {
-        // Checks if this intermediate task has any dependency on a or b.
-        if (!graph.areIndependent(a, node.get()) ||
-            !graph.areIndependent(b, node.get())) {
-          return false;
-        }
-      }
-    }
-    return true;
-  }
-
-  // Performs IR-level fusion of two independent tasks.
-  //
-  // DFG-Level Fusion:
-  //   Since this pass runs post-lowering, each task body is single-block
-  //   containing counter ops, one neura.kernel op, and a taskflow.yield.
-  //   Fusion concatenates both DFGs into a single neura.kernel (they are
-  //   independent, so just placed side-by-side).  The fused task is then
-  //   profiled through InsertDataMov + mapper to get accurate compiled_ii.
-  bool performFusion(func::FuncOp func, TaskGraphNode *node_a,
-                     TaskGraphNode *node_b, TaskDependencyGraph &graph,
-                     ProfileFn profile_fn) {
-    auto task_a = node_a->op;
-    auto task_b = node_b->op;
-
-    // Safety: both tasks must be in the same block.
-    if (task_a->getBlock() != task_b->getBlock()) {
-      llvm::errs() << "  [Fuse] Skipping: tasks in different blocks\n";
-      return false;
-    }
-
-    // Safety: fusion requires single-block task bodies.
-    if (!task_a.getBody().hasOneBlock() || !task_b.getBody().hasOneBlock()) {
-      llvm::errs() << "  [Fuse] Skipping: multi-block task body\n";
-      return false;
-    }
-
-    // Ensures task_a comes before task_b in the IR for correct dominance.
-    if (!task_a->isBeforeInBlock(task_b)) {
-      std::swap(task_a, task_b);
-      std::swap(node_a, node_b);
-    }
-
-    llvm::errs() << "  [Fuse] Merging " << task_a.getTaskName() << " + "
-                 << task_b.getTaskName() << "\n";
-
-    // Computes the correct insertion point: must be after all operands of
-    // both tasks are defined, but before any consumer of either task's
-    // results. We find the latest-positioned operand definition and insert
-    // right after it.
-    Operation *latest_def = task_a.getOperation();
-    auto updateLatest = [&](ValueRange operands) {
-      for (Value v : operands) {
-        if (auto *def_op = v.getDefiningOp()) {
-          if (def_op->getBlock() == task_a->getBlock() &&
-              latest_def->isBeforeInBlock(def_op)) {
-            latest_def = def_op;
-          }
-        }
-      }
-    };
-    updateLatest(task_a.getWillReads());
-    updateLatest(task_a.getWillWrites());
-    updateLatest(task_a.getValueInputs());
-    updateLatest(task_b.getWillReads());
-    updateLatest(task_b.getWillWrites());
-    updateLatest(task_b.getValueInputs());
-
-    // Inserts right after the latest operand definition.
-    OpBuilder builder(latest_def->getBlock(),
-                      std::next(Block::iterator(latest_def)));
-
-    // Step 1: Builds merged operand lists.
-    SmallVector<Value> merged_read_memrefs;
-    SmallVector<Value> merged_write_memrefs;
-    SmallVector<Value> merged_value_inputs;
-    SmallVector<Value> merged_original_read_memrefs;
-    SmallVector<Value> merged_original_write_memrefs;
-
-    // Deduplicates values when merging operand lists from both tasks.
-    auto addUnique = [](SmallVector<Value> &target, ValueRange source) {
-      for (Value v : source) {
-        if (llvm::find(target, v) == target.end()) {
-          target.push_back(v);
-        }
-      }
-    };
-
-    addUnique(merged_read_memrefs, task_a.getWillReads());
-    addUnique(merged_read_memrefs, task_b.getWillReads());
-    addUnique(merged_write_memrefs, task_a.getWillWrites());
-    addUnique(merged_write_memrefs, task_b.getWillWrites());
-    addUnique(merged_value_inputs, task_a.getValueInputs());
-    addUnique(merged_value_inputs, task_b.getValueInputs());
-    addUnique(merged_original_read_memrefs, task_a.getOriginalReadMemrefs());
-    addUnique(merged_original_read_memrefs, task_b.getOriginalReadMemrefs());
-    addUnique(merged_original_write_memrefs, task_a.getOriginalWriteMemrefs());
-    addUnique(merged_original_write_memrefs, task_b.getOriginalWriteMemrefs());
-
-    // Step 2: Builds result types.
-    SmallVector<Type> read_output_types;
-    for (Value v : merged_read_memrefs) {
-      read_output_types.push_back(v.getType());
-    }
-    SmallVector<Type> write_output_types;
-    for (Value v : merged_write_memrefs) {
-      write_output_types.push_back(v.getType());
-    }
-    SmallVector<Type> value_output_types;
-    for (Value v : task_a.getValueOutputs()) {
-      value_output_types.push_back(v.getType());
-    }
-    for (Value v : task_b.getValueOutputs()) {
-      value_output_types.push_back(v.getType());
-    }
-
-    // Step 3: Creates fused task name.
-    std::string fused_name = task_a.getTaskName().str() + "_" +
-                             task_b.getTaskName().str() + "_utilfused";
-
-    // Step 4: Creates the fused task op.
-    auto fused_task = builder.create<TaskflowTaskOp>(
-        task_a.getLoc(), read_output_types, write_output_types,
-        value_output_types, merged_read_memrefs, merged_write_memrefs,
-        merged_value_inputs, fused_name, merged_original_read_memrefs,
-        merged_original_write_memrefs);
-
-    // ================================================================
-    // Region-Level Fusion (single-block task bodies)
-    // ================================================================
-
-    // Step 5: Clones both task regions into the fused task body.
-    // Maps source task's block args to fused task's block args.
-    auto buildTaskArgMapping = [&](TaskflowTaskOp orig_task,
-                                   Region &fused_region, IRMapping &mapping) {
-      Block &src_entry = orig_task.getBody().front();
-      unsigned src_idx = 0;
-      unsigned read_count = orig_task.getWillReads().size();
-      unsigned write_count = orig_task.getWillWrites().size();
-
-      for (unsigned i = 0; i < read_count; ++i) {
-        Value orig_memref = orig_task.getWillReads()[i];
-        auto it = llvm::find(merged_read_memrefs, orig_memref);
-        assert(it != merged_read_memrefs.end());
-        unsigned fused_idx = std::distance(merged_read_memrefs.begin(), it);
-        mapping.map(src_entry.getArgument(src_idx + i),
-                    fused_region.front().getArgument(fused_idx));
-      }
-      src_idx += read_count;
-
-      for (unsigned i = 0; i < write_count; ++i) {
-        Value orig_memref = orig_task.getWillWrites()[i];
-        auto it = llvm::find(merged_write_memrefs, orig_memref);
-        assert(it != merged_write_memrefs.end());
-        unsigned fused_idx = merged_read_memrefs.size() +
-                             std::distance(merged_write_memrefs.begin(), it);
-        mapping.map(src_entry.getArgument(src_idx + i),
-                    fused_region.front().getArgument(fused_idx));
-      }
-      src_idx += write_count;
-
-      for (unsigned i = 0; i < orig_task.getValueInputs().size(); ++i) {
-        Value orig_val = orig_task.getValueInputs()[i];
-        auto it = llvm::find(merged_value_inputs, orig_val);
-        assert(it != merged_value_inputs.end());
-        unsigned fused_idx = merged_read_memrefs.size() +
-                             merged_write_memrefs.size() +
-                             std::distance(merged_value_inputs.begin(), it);
-        mapping.map(src_entry.getArgument(src_idx + i),
-                    fused_region.front().getArgument(fused_idx));
-      }
-    };
-
-    // Creates the fused task's entry block with merged block args.
-    Block *entry_block = new Block();
-    fused_task.getBody().push_back(entry_block);
-    for (Value v : merged_read_memrefs)
-      entry_block->addArgument(v.getType(), fused_task.getLoc());
-    for (Value v : merged_write_memrefs)
-      entry_block->addArgument(v.getType(), fused_task.getLoc());
-    for (Value v : merged_value_inputs)
-      entry_block->addArgument(v.getType(), fused_task.getLoc());
-
-    // Clones non-yield ops from task_a and task_b into fused entry block.
-    IRMapping mapping_a;
-    buildTaskArgMapping(task_a, fused_task.getBody(), mapping_a);
-
-    IRMapping mapping_b;
-    buildTaskArgMapping(task_b, fused_task.getBody(), mapping_b);
-
-    // Clones all non-yield ops from task_a's body into the fused entry block.
-    {
-      OpBuilder ob = OpBuilder::atBlockEnd(entry_block);
-      for (Operation &op : task_a.getBody().front()) {
-        if (isa<TaskflowYieldOp>(&op))
-          continue;
-        ob.clone(op, mapping_a);
-      }
-    }
-
-    // Clones all non-yield ops from task_b's body into the fused entry block.
-    {
-      OpBuilder ob = OpBuilder::atBlockEnd(entry_block);
-      for (Operation &op : task_b.getBody().front()) {
-        if (isa<TaskflowYieldOp>(&op))
-          continue;
-        ob.clone(op, mapping_b);
-      }
-    }
-
-    // Identifies the two cloned kernels in the fused entry block.
-    neura::KernelOp cloned_kernel_a, cloned_kernel_b;
-    {
-      SmallVector<neura::KernelOp> fused_kernels;
-      fused_task.walk([&](neura::KernelOp k) { fused_kernels.push_back(k); });
-      assert(fused_kernels.size() == 2 &&
-             "[performFusion] expected exactly 2 cloned kernels");
-      cloned_kernel_a = fused_kernels[0];
-      cloned_kernel_b = fused_kernels[1];
-    }
-
-    // Merges the two cloned kernels into one fused kernel.
-    SmallVector<Value> merged_kernel_inputs;
-    auto addKernelInputs = [&](neura::KernelOp kernel) {
-      for (Value inp : kernel.getInputs()) {
-        if (llvm::find(merged_kernel_inputs, inp) ==
-            merged_kernel_inputs.end()) {
-          merged_kernel_inputs.push_back(inp);
-        }
-      }
-    };
-    addKernelInputs(cloned_kernel_a);
-    addKernelInputs(cloned_kernel_b);
-
-    // Concatenates iter_args from both kernels (kernel_a first, then kernel_b).
-    SmallVector<Value> merged_iter_args;
-    for (Value v : cloned_kernel_a.getIterArgsInit())
-      merged_iter_args.push_back(v);
-    for (Value v : cloned_kernel_b.getIterArgsInit())
-      merged_iter_args.push_back(v);
-
-    // Concatenates result types from both kernels.
-    SmallVector<Type> merged_kernel_results;
-    for (Type t : cloned_kernel_a.getResultTypes())
-      merged_kernel_results.push_back(t);
-    for (Type t : cloned_kernel_b.getResultTypes())
-      merged_kernel_results.push_back(t);
-
-    // Creates the fused kernel op right before cloned_kernel_a.
-    OpBuilder fused_kb(cloned_kernel_a);
-    auto fused_kernel = fused_kb.create<neura::KernelOp>(
-        task_a.getLoc(), merged_kernel_results, merged_kernel_inputs,
-        merged_iter_args,
-        /*cgra_id=*/nullptr, /*kernel_name=*/nullptr,
-        /*accelerator=*/builder.getStringAttr("neura"),
-        /*kernel_metadata=*/nullptr);
-    fused_kernel->setAttr("dataflow_mode", builder.getStringAttr("predicate"));
-
-    // Builds kernel entry block and block-arg mappings.
-    Region &fused_kernel_region = fused_kernel.getBody();
-    Block *kernel_body = builder.createBlock(&fused_kernel_region);
-    for (Value v : merged_kernel_inputs)
-      kernel_body->addArgument(v.getType(), task_a.getLoc());
-    for (Value v : merged_iter_args)
-      kernel_body->addArgument(v.getType(), task_a.getLoc());
-
-    // Maps each original kernel's block args to the fused kernel's block args.
-    // iter_offset tracks where this kernel's iter_args start in the merged
-    // list.
-    auto buildKernelArgMapping = [&](neura::KernelOp kernel,
-                                     unsigned iter_offset) -> IRMapping {
-      IRMapping km;
-      Block &src_entry = kernel.getBody().front();
-      unsigned src_idx = 0;
-
-      // Maps kernel input args.
-      for (Value inp : kernel.getInputs()) {
-        auto it = llvm::find(merged_kernel_inputs, inp);
-        assert(it != merged_kernel_inputs.end());
-        unsigned fused_idx = std::distance(merged_kernel_inputs.begin(), it);
-        km.map(src_entry.getArgument(src_idx),
-               kernel_body->getArgument(fused_idx));
-        src_idx++;
-      }
-
-      // Maps iter_args.
-      for (unsigned i = 0; i < kernel.getIterArgsInit().size(); ++i) {
-        km.map(src_entry.getArgument(src_idx + i),
-               kernel_body->getArgument(merged_kernel_inputs.size() +
-                                        iter_offset + i));
-      }
-
-      return km;
-    };
-
-    IRMapping kernel_mapping_a = buildKernelArgMapping(cloned_kernel_a, 0);
-    IRMapping kernel_mapping_b = buildKernelArgMapping(
-        cloned_kernel_b, cloned_kernel_a.getIterArgsInit().size());
-
-    // Clones DFG ops from both kernels and creates the combined neura.yield.
-    {
-      OpBuilder kb = OpBuilder::atBlockEnd(kernel_body);
-      for (auto &op : cloned_kernel_a.getBody().front().getOperations()) {
-        if (isa<neura::YieldOp>(&op))
-          continue;
-        kb.clone(op, kernel_mapping_a);
-      }
-      for (auto &op : cloned_kernel_b.getBody().front().getOperations()) {
-        if (isa<neura::YieldOp>(&op))
-          continue;
-        kb.clone(op, kernel_mapping_b);
-      }
-
-      // Collects yield operands from both kernels' original yields.
-      SmallVector<Value> merged_iter_args_next;
-      SmallVector<Value> merged_results;
-      if (auto yield_a = dyn_cast<neura::YieldOp>(
-              cloned_kernel_a.getBody().front().getTerminator())) {
-        for (Value v : yield_a.getIterArgsNext())
-          merged_iter_args_next.push_back(kernel_mapping_a.lookupOrDefault(v));
-        for (Value v : yield_a.getResults())
-          merged_results.push_back(kernel_mapping_a.lookupOrDefault(v));
-      }
-      if (auto yield_b = dyn_cast<neura::YieldOp>(
-              cloned_kernel_b.getBody().front().getTerminator())) {
-        for (Value v : yield_b.getIterArgsNext())
-          merged_iter_args_next.push_back(kernel_mapping_b.lookupOrDefault(v));
-        for (Value v : yield_b.getResults())
-          merged_results.push_back(kernel_mapping_b.lookupOrDefault(v));
-      }
-
-      // Creates the combined neura.yield and preserves yield_type from
-      // kernel_a.
-      auto fused_yield = kb.create<neura::YieldOp>(
-          task_a.getLoc(), merged_iter_args_next, merged_results);
-      if (auto yield_a = dyn_cast<neura::YieldOp>(
-              cloned_kernel_a.getBody().front().getTerminator())) {
-        if (auto attr = yield_a->getAttr("yield_type"))
-          fused_yield->setAttr("yield_type", attr);
-      }
-    }
-
-    // Replaces uses of cloned kernels with fused kernel results, then erases.
-    {
-      unsigned result_idx = 0;
-      for (unsigned i = 0; i < cloned_kernel_a.getNumResults(); ++i) {
-        cloned_kernel_a.getResult(i).replaceAllUsesWith(
-            fused_kernel.getResult(result_idx++));
-      }
-      for (unsigned i = 0; i < cloned_kernel_b.getNumResults(); ++i) {
-        cloned_kernel_b.getResult(i).replaceAllUsesWith(
-            fused_kernel.getResult(result_idx++));
-      }
-      cloned_kernel_a.erase();
-      cloned_kernel_b.erase();
-    }
-
-    // Builds and inserts the merged taskflow.yield.
-    {
-      // Read outputs pass through the entry block's read-memref args.
-      SmallVector<Value> yield_reads;
-      for (size_t i = 0; i < merged_read_memrefs.size(); ++i) {
-        yield_reads.push_back(entry_block->getArgument(i));
-      }
-
-      // Writes outputs pass through the entry block's write-memref args.
-      SmallVector<Value> yield_writes;
-      for (size_t i = 0; i < merged_write_memrefs.size(); ++i) {
-        yield_writes.push_back(
-            entry_block->getArgument(merged_read_memrefs.size() + i));
-      }
-
-      // Value outputs come from the fused kernel's results.
-      SmallVector<Value> yield_values;
-      unsigned val_idx = 0;
-      for (unsigned i = 0; i < task_a.getValueOutputs().size(); ++i)
-        yield_values.push_back(fused_kernel.getResult(val_idx++));
-      for (unsigned i = 0; i < task_b.getValueOutputs().size(); ++i)
-        yield_values.push_back(fused_kernel.getResult(val_idx++));
-
-      // Erases auto-inserted yield and creates the merged one.
-      if (!entry_block->empty()) {
-        if (auto existing_yield =
-                dyn_cast<TaskflowYieldOp>(entry_block->back())) {
-          existing_yield.erase();
-        }
-      }
-      OpBuilder tb = OpBuilder::atBlockEnd(entry_block);
-      tb.create<TaskflowYieldOp>(fused_task.getLoc(), yield_reads, yield_writes,
-                                 yield_values);
-    }
-
-    // Step 6: Sets fused trip_count (max of both independent tasks).
-    int64_t fused_trip = std::max(node_a->trip_count, node_b->trip_count);
-    fused_task->setAttr("trip_count",
-                        OpBuilder(fused_task).getI64IntegerAttr(fused_trip));
-
-    // Profiles the fused task to obtain its compiled_ii and steps.
-    {
-      TaskGraphNode fused_node(/*id=*/0, fused_task);
-      fused_node.trip_count = fused_trip;
-      profile_fn(&fused_node, fused_task);
-      {
-        OpBuilder b(fused_task);
-        MLIRContext *ctx = fused_task->getContext();
-        SmallVector<NamedAttribute, 1> profile_attrs;
-        profile_attrs.push_back(
-            NamedAttribute(StringAttr::get(ctx, "duration"),
-                           b.getI32IntegerAttr(fused_node.steps)));
-        fused_task->setAttr("profile_info",
-                            DictionaryAttr::get(ctx, profile_attrs));
-        fused_task->setAttr("compiled_ii", b.getI64IntegerAttr(fused_node.ii));
-      }
-    }
-
-    // Step 7: Replaces uses of original tasks' results.
-    // Value outputs are ordered: task_a's value outputs first, then task_b's.
-    unsigned val_offset_a = 0;
-    unsigned val_offset_b = task_a.getValueOutputs().size();
-    replaceTaskResults(task_a, fused_task, merged_read_memrefs,
-                       merged_write_memrefs, val_offset_a);
-    replaceTaskResults(task_b, fused_task, merged_read_memrefs,
-                       merged_write_memrefs, val_offset_b);
-
-    // Step 8: Erases original tasks.
-    // Verifies no remaining uses before erasing.
-    auto verifyNoUses = [](TaskflowTaskOp task, StringRef label) {
-      for (Value result : task->getResults()) {
-        if (!result.use_empty()) {
-          llvm::errs() << "[performFusion] ERROR: " << label << " result #"
-                       << cast<OpResult>(result).getResultNumber()
-                       << " still has uses:\n";
-          for (auto &use : result.getUses()) {
-            llvm::errs() << "  used by: ";
-            use.getOwner()->print(llvm::errs());
-            llvm::errs() << "\n";
-          }
-        }
-      }
-    };
-    verifyNoUses(task_a, "task_a");
-    verifyNoUses(task_b, "task_b");
-    task_a.erase();
-    task_b.erase();
-
-    return true;
-  }
-
-  // Finds the index of a value in a list.
-  unsigned findOperandIndex(const SmallVector<Value> &list, Value v) {
-    for (unsigned i = 0; i < list.size(); ++i) {
-      if (list[i] == v)
-        return i;
-    }
-    llvm_unreachable("Value not found in operand list");
-  }
-
-  // Replaces results of an original task with corresponding results from the
-  // fused task. Handles both write outputs (memrefs) and value outputs
-  // (reductions, iter_args).
-  void replaceTaskResults(TaskflowTaskOp orig_task, TaskflowTaskOp fused_task,
-                          const SmallVector<Value> &merged_read_memrefs,
-                          const SmallVector<Value> &merged_write_memrefs,
-                          unsigned value_output_offset) {
-    // Read outputs: maps by matching the original read memref to its
-    // position in the merged read memrefs list.
-    for (unsigned i = 0; i < orig_task.getDoneReads().size(); ++i) {
-      Value orig_result = orig_task.getDoneReads()[i];
-      Value orig_read = orig_task.getWillReads()[i];
-      unsigned fused_idx = findOperandIndex(merged_read_memrefs, orig_read);
-      orig_result.replaceAllUsesWith(fused_task.getDoneReads()[fused_idx]);
-    }
-    // Writes outputs: maps by matching the original write memref to its
-    // position in the merged write memrefs list.
-    for (unsigned i = 0; i < orig_task.getDoneWrites().size(); ++i) {
-      Value orig_result = orig_task.getDoneWrites()[i];
-      Value orig_write = orig_task.getWillWrites()[i];
-      unsigned fused_idx = findOperandIndex(merged_write_memrefs, orig_write);
-      orig_result.replaceAllUsesWith(fused_task.getDoneWrites()[fused_idx]);
-    }
-    // Value outputs: each original task's value_output[i] maps to
-    // fused_task.getValueOutputs()[value_output_offset + i].
-    for (unsigned i = 0; i < orig_task.getValueOutputs().size(); ++i) {
-      Value orig_val = orig_task.getValueOutputs()[i];
-      orig_val.replaceAllUsesWith(
-          fused_task.getValueOutputs()[value_output_offset + i]);
-    }
-  }
-};
-
-//===----------------------------------------------------------------------===//
 // Pass Definition
 //===----------------------------------------------------------------------===//
 
 struct ResourceAwareTaskOptimizationPass
-    : public PassWrapper<ResourceAwareTaskOptimizationPass,
-                         OperationPass<func::FuncOp>> {
-  MLIR_DEFINE_EXPLICIT_INTERNAL_INLINE_TYPE_ID(
-      ResourceAwareTaskOptimizationPass)
-
-  ResourceAwareTaskOptimizationPass() = default;
-  ResourceAwareTaskOptimizationPass(
-      const ResourceAwareTaskOptimizationPass &other)
-      : PassWrapper(other) {}
-
-  StringRef getArgument() const override {
-    return "resource-aware-task-optimization";
-  }
-
-  StringRef getDescription() const override {
-    return "Balances pipeline latency and fuses independent tasks for CGRA "
-           "utilization";
-  }
-
-  void getDependentDialects(DialectRegistry &registry) const override {
-    registry.insert<func::FuncDialect>();
-    registry.insert<memref::MemRefDialect>();
-    registry.insert<neura::NeuraDialect>();
-    registry.insert<taskflow::TaskflowDialect>();
-  }
-
-  // Estimation mode for profiling task II / steps.
-  //   "compiled" (default): runs the full Neura lowering + mapping pipeline
-  //       to obtain accurate compiled_ii and steps from MapToAcceleratorPass.
-  //   "analytical": uses only ResMII / RecMII analytical estimates without
-  //       running the mapper.  Much faster but less accurate — useful for
-  //       rapid design-space exploration or when the mapper is unavailable.
-  Option<std::string> estimationMode{
-      *this, "estimation-mode",
-      llvm::cl::desc(
-          "Profiling estimation mode: 'compiled' (default) runs the full "
-          "Neura lowering + mapping pipeline for accurate II/steps; "
-          "'analytical' uses only ResMII/RecMII analytical estimates "
-          "(faster but less accurate)."),
-      llvm::cl::init("compiled")};
-
-  // Controls whether the balance phase skips the mapper during speculative
-  // profiling.  Default is true (analytical-only) for speed — the mapper can
-  // backtrack indefinitely on larger tile arrays.  Set to false to run the
-  // real mapper during balance probes for accurate compiled_ii at the cost
-  // of longer compile times.
-  Option<bool> balanceSkipMapper{
-      *this, "balance-skip-mapper",
-      llvm::cl::desc(
-          "Whether balance probes skip the mapper and use only analytical "
-          "ResMII/RecMII estimates (default: true).  Set to false for "
-          "accurate compiled_ii during balance at the cost of compile time."),
-      llvm::cl::init(true)};
+    : public mlir::amoeba::neura::impl::ResourceAwareTaskOptimizationBase<
+          ResourceAwareTaskOptimizationPass> {
+  using ResourceAwareTaskOptimizationBase::ResourceAwareTaskOptimizationBase;
 
   void runOnOperation() override {
-    func::FuncOp func = getOperation();
+    func::FuncOp func_op = getOperation();
+    bool use_analytical = (estimationMode == "analytical");
 
-    bool use_analytical = (estimationMode.getValue() == "analytical");
+    TaskDependencyGraph task_graph;
+    task_graph.build(func_op, use_analytical);
+    if (task_graph.nodes.empty()) {
+      return;
+    }
 
-    llvm::errs() << "=== ResourceAwareTaskOptimization on " << func.getName()
-                 << " (estimation-mode=" << estimationMode.getValue()
-                 << ") ===\n";
-
-    constexpr int kMaxOuterIterations = 10;
-
-    for (int outer = 0; outer < kMaxOuterIterations; ++outer) {
-      // Rebuilds graph from current IR state.
-      TaskDependencyGraph graph;
-      graph.build(func, use_analytical);
-
-      if (graph.nodes.empty()) {
-        return;
-      }
-
-      int num_tasks = graph.nodes.size();
-
-      // Asserts that initial tasks fit in the grid.
-      assert(num_tasks <= kTotalCGRAs &&
-             "Number of tasks exceeds 4x4 CGRA grid capacity! "
-             "Reduce task count via streaming fusion or increase grid size.");
-
-      llvm::errs() << "[ResourceAware] Iteration " << outer << ": " << num_tasks
-                   << " tasks\n";
-      for (auto &node : graph.nodes) {
-        llvm::errs() << "  Task " << node->id << " (" << node->op.getTaskName()
-                     << "): trip_count=" << node->trip_count
-                     << ", cgra_count=" << node->cgra_count
-                     << ", est_latency=" << node->estimatedLatency() << "\n";
-      }
-
-      // Phase 1: Utilization Fusion.
-      // Fuses independent tasks to free up CGRA budget for balance.
-      UtilizationFuser fuser;
-      // Exposes TaskDependencyGraph::profileTask to UtilizationFuser via a
-      // lambda so fused tasks get real profiling.  In analytical mode, the
-      // mapper is skipped entirely (only ResMII/RecMII estimates are used).
-      auto profile_fn = [&graph, use_analytical](TaskGraphNode *node,
-                                                 TaskflowTaskOp task) {
-        graph.profileTask(node, task, /*skip_mapper=*/use_analytical);
-      };
-      bool fuse_changed = fuser.fuse(func, graph, profile_fn);
-
-      llvm::errs() << "[ResourceAware] After fusion: total_cgras="
-                   << graph.getTotalAllocatedCGRAs() << "\n";
-
-      // Rebuilds graph after fusion (tasks may have been erased/created).
-      if (fuse_changed) {
-        graph = TaskDependencyGraph();
-        graph.build(func, use_analytical);
-      }
-
-      // Phase 2: Latency-Aware Pipeline Balance.
-      // Balance probes always use analytical-only profiling (skip_mapper=true)
-      // to avoid exponential backtracking blowup during speculative probing.
-      // The balance-skip-mapper flag now only controls whether a final
-      // verification mapper run is performed after convergence (see below).
-      auto balance_profile_fn = [&graph](TaskGraphNode *node,
-                                         TaskflowTaskOp task) {
-        graph.profileTask(node, task, /*skip_mapper=*/true);
+    // When task count stays within the 16-CGRA spatial grid and all tasks share
+    // a single block DAG, greedily assign spare CGRAs to critical-path
+    // bottlenecks. When tasks exceed 16 CGRAs (or span multiple CFG/SCF blocks),
+    // skip spatial expansion so every task retains baseline 1x1 profiling for
+    // downstream spatial-temporal time-multiplexing.
+    if (!task_graph.spans_multiple_blocks &&
+        static_cast<int>(task_graph.nodes.size()) < kTotalCGRAs) {
+      auto balance_profile_fn = [&task_graph](TaskGraphNode *task_node,
+                                              TaskflowTaskOp task_op) {
+        task_graph.profileTask(task_node, task_op, /*skip_mapper=*/true);
       };
       PipelineBalancer balancer;
-      bool balance_changed = balancer.balance(graph, balance_profile_fn);
+      balancer.balance(task_graph, balance_profile_fn);
+    } else {
+      LLVM_DEBUG(llvm::dbgs()
+                 << "[ResourceAware] Skipping spatial expansion ("
+                 << task_graph.nodes.size() << " tasks, multi_block="
+                 << task_graph.spans_multiple_blocks << ")\n");
+    }
 
-      // Writes back attributes so the next iteration sees them.
-      if (balance_changed || fuse_changed) {
-        for (auto &node : graph.nodes) {
-          OpBuilder b(node->op);
-          node->op->setAttr("cgra_count",
-                            b.getI32IntegerAttr(node->cgra_count));
-          if (node->ii != kUnprofiled) {
-            node->op->setAttr("compiled_ii", b.getI32IntegerAttr(node->ii));
-          }
-          if (node->steps != kUnprofiled) {
-            SmallVector<NamedAttribute, 1> profile_attrs;
-            profile_attrs.push_back(
-                NamedAttribute(StringAttr::get(b.getContext(), "duration"),
-                               b.getI32IntegerAttr(node->steps)));
-            node->op->setAttr(
-                "profile_info",
-                DictionaryAttr::get(b.getContext(), profile_attrs));
-          }
-          if (node->trip_count > 0) {
-            node->op->setAttr("trip_count",
-                              b.getI32IntegerAttr(node->trip_count));
-          }
-          if (balance_changed && node->cgra_count > 1) {
-            llvm::errs() << "  [Balance] " << node->op.getTaskName()
-                         << " -> cgra_count=" << node->cgra_count
-                         << ", est_latency=" << node->estimatedLatency()
-                         << "\n";
-          }
-        }
-      }
-
-      llvm::errs() << "[ResourceAware] After balance: total_cgras="
-                   << graph.getTotalAllocatedCGRAs() << "\n";
-
-      if (!balance_changed && !fuse_changed) {
-        // Converged — optionally re-profile with the real mapper for accuracy.
-        // When balance-skip-mapper=false, runs the mapper once per task that
-        // had its cgra_count changed, to get authoritative compiled_ii/steps.
-        bool balance_skip_mapper =
-            use_analytical || balanceSkipMapper.getValue();
-        if (!balance_skip_mapper) {
-          llvm::errs() << "[ResourceAware] Running final mapper verification "
-                       << "for converged allocation...\n";
-          for (auto &node : graph.nodes) {
-            // Re-profile with the real mapper to get accurate II/steps.
-            node->shape = pickBestShape(node->cgra_count);
-            graph.profileTask(node.get(), node->op,
-                              /*skip_mapper=*/false);
-          }
-        }
-
-        // Writes ALL attributes (cgra_count, ii, steps) to IR for every task.
-        for (auto &node : graph.nodes) {
-          OpBuilder b(node->op);
-          node->shape = pickBestShape(node->cgra_count);
-          node->op->setAttr("cgra_count",
-                            b.getI32IntegerAttr(node->cgra_count));
-          node->op->setAttr("compiled_ii", b.getI32IntegerAttr(node->ii));
-          {
-            SmallVector<NamedAttribute, 1> profile_attrs;
-            profile_attrs.push_back(
-                NamedAttribute(StringAttr::get(b.getContext(), "duration"),
-                               b.getI32IntegerAttr(node->steps)));
-            node->op->setAttr(
-                "profile_info",
-                DictionaryAttr::get(b.getContext(), profile_attrs));
-          }
-          node->op->setAttr("trip_count",
-                            b.getI32IntegerAttr(node->trip_count));
-          // Writes cgra_shape attribute: simple "NxM" bounding-box string.
-          // The detailed occupancy diagram is printed in the summary below.
-          std::string shape_str = node->shape.irAttr();
-          node->op->setAttr("cgra_shape", b.getStringAttr(shape_str));
-        }
-        break;
+    bool skip_final_mapper = use_analytical || balanceSkipMapper;
+    if (!skip_final_mapper) {
+      for (auto &task_node : task_graph.nodes) {
+        task_node->shape = pickBestShape(task_node->cgra_count);
+        task_graph.profileTask(task_node.get(), task_node->op,
+                               /*skip_mapper=*/false);
       }
     }
 
-    // Performs final validation and tile occupation summary with visual 4x4
-    // grid.
-    {
-      TaskDependencyGraph final_graph;
-      final_graph.build(func, use_analytical);
-      int final_total = final_graph.getTotalAllocatedCGRAs();
-
-      // Assigns each task a single character label for the combined grid.
-      // Tasks are labelled '0','1','2',... ; free cells shown as '.'.
-      // grid[row][col] == -1 means free.
-      std::vector<std::vector<int>> combined_grid(
-          kCgraGridRows, std::vector<int>(kCgraGridCols, -1));
-
-      // Packs tasks onto the grid left-to-right, top-to-bottom.
-      int next_col = 0, next_row = 0;
-      int task_idx = 0;
-
-      llvm::errs() << "\n=== Tile Occupation Summary (4x" << kCgraGridCols
-                   << " CGRA Grid) ===\n";
-
-      for (auto &node : final_graph.nodes) {
-        auto shape = pickBestShape(node->cgra_count);
-        int tile_rows = shape.rows * neura::getArchitecture().getPerCgraRows();
-        int tile_cols =
-            shape.cols * neura::getArchitecture().getPerCgraColumns();
-
-        // Per-task grid (shape.rows x shape.cols bbox, filled up to
-        // cgra_count).
-        llvm::errs() << "\n  [" << task_idx << "] " << node->op.getTaskName()
-                     << "  cgra_count=" << node->cgra_count
-                     << "  shape=" << shape.describe(node->cgra_count)
-                     << "  tile_array=" << tile_rows << "x" << tile_cols
-                     << "  ii=" << node->ii << "  steps=" << node->steps
-                     << "  trip_count=" << node->trip_count << "\n";
-
-        // Draws a per-task bounding-box grid (shape.rows x shape.cols).
-        int remaining = node->cgra_count;
-        llvm::errs() << "      +";
-        for (int c = 0; c < shape.cols; ++c)
-          llvm::errs() << "---+";
-        llvm::errs() << "\n";
-        for (int r = 0; r < shape.rows; ++r) {
-          llvm::errs() << "      |";
-          for (int c = 0; c < shape.cols; ++c) {
-            if (remaining > 0) {
-              llvm::errs() << " # |";
-              --remaining;
-            } else {
-              llvm::errs() << "   |";
-            }
-          }
-          llvm::errs() << "\n";
-          llvm::errs() << "      +";
-          for (int c = 0; c < shape.cols; ++c)
-            llvm::errs() << "---+";
-          llvm::errs() << "\n";
-        }
-
-        // Places onto combined grid (pack sequentially).
-        int placed = 0;
-        for (int r = next_row; r < kCgraGridRows && placed < node->cgra_count;
-             ++r) {
-          for (int c = (r == next_row ? next_col : 0);
-               c < kCgraGridCols && placed < node->cgra_count; ++c) {
-            combined_grid[r][c] = task_idx;
-            next_row = r;
-            next_col = c + 1;
-            if (next_col >= kCgraGridCols) {
-              next_col = 0;
-              next_row = r + 1;
-            }
-            ++placed;
-          }
-        }
-        ++task_idx;
-      }
-
-      // Prints combined 4xN grid.
-      llvm::errs() << "\n  Combined 4x" << kCgraGridCols << " Grid"
-                   << " (" << final_total << "/" << kTotalCGRAs << " used):\n";
-      llvm::errs() << "  +";
-      for (int c = 0; c < kCgraGridCols; ++c)
-        llvm::errs() << "---+";
-      llvm::errs() << "\n";
-      for (int r = 0; r < kCgraGridRows; ++r) {
-        llvm::errs() << "  |";
-        for (int c = 0; c < kCgraGridCols; ++c) {
-          int t = combined_grid[r][c];
-          if (t < 0)
-            llvm::errs() << " . |";
-          else
-            llvm::errs() << " " << (char)('0' + t) << " |";
-        }
-        llvm::errs() << "\n";
-        llvm::errs() << "  +";
-        for (int c = 0; c < kCgraGridCols; ++c)
-          llvm::errs() << "---+";
-        llvm::errs() << "\n";
-      }
-      llvm::errs() << "  (" << (kTotalCGRAs - final_total) << " free)\n";
-      llvm::errs() << "================================================\n";
-
-      llvm::errs() << "[ResourceAware] Final: " << final_graph.nodes.size()
-                   << " tasks, " << final_total << " CGRAs\n";
-      assert(final_total <= kTotalCGRAs &&
-             "Total CGRA allocation exceeds 4x4 grid after optimization!");
+    for (auto &task_node : task_graph.nodes) {
+      OpBuilder attr_builder(task_node->op);
+      task_node->shape = pickBestShape(task_node->cgra_count);
+      task_node->op->setAttr(
+          "cgra_count", attr_builder.getI32IntegerAttr(task_node->cgra_count));
+      task_node->op->setAttr("compiled_ii",
+                             attr_builder.getI32IntegerAttr(task_node->ii));
+      SmallVector<NamedAttribute, 1> profile_attrs;
+      profile_attrs.emplace_back(
+          StringAttr::get(attr_builder.getContext(), "duration"),
+          attr_builder.getI32IntegerAttr(task_node->steps));
+      task_node->op->setAttr(
+          "profile_info",
+          DictionaryAttr::get(attr_builder.getContext(), profile_attrs));
+      task_node->op->setAttr(
+          "trip_count", attr_builder.getI32IntegerAttr(task_node->trip_count));
+      task_node->op->setAttr(
+          "cgra_shape", attr_builder.getStringAttr(task_node->shape.irAttr()));
     }
+
+    LLVM_DEBUG(llvm::dbgs()
+               << "[ResourceAware] Final: " << task_graph.nodes.size()
+               << " tasks, " << task_graph.getTotalAllocatedCGRAs()
+               << " CGRAs\n");
   }
 };
 
