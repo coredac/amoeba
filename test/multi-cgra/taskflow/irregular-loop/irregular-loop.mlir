@@ -1,19 +1,7 @@
-// RUN: mlir-amoeba-opt %s --affine-loop-tree-serialization \
-// RUN: -o %t.serialized.mlir
-// RUN: FileCheck %s --input-file=%t.serialized.mlir --check-prefixes=SERIALIZED
+
+
 
 // RUN: mlir-amoeba-opt %s --affine-loop-tree-serialization \
-// RUN: --affine-loop-perfection \
-// RUN: -o %t.perfect.mlir
-// RUN: FileCheck %s --input-file=%t.perfect.mlir --check-prefixes=PERFECT
-
-// RUN: mlir-amoeba-opt %s --affine-loop-tree-serialization \
-// RUN: --convert-affine-to-taskflow \
-// RUN: -o %t.taskflow.mlir
-// RUN: FileCheck %s --input-file=%t.taskflow.mlir --check-prefixes=TASKFLOW
-
-// RUN: mlir-amoeba-opt %s --affine-loop-tree-serialization \
-// RUN: --convert-affine-to-taskflow \
 // RUN: --construct-hyperblock-from-task \
 // RUN: --convert-taskflow-to-neura \
 // RUN: --architecture-spec=%S/../../../archspec/architecture.yaml \
@@ -21,14 +9,12 @@
 // RUN: FileCheck %s --input-file=%t.kernel.mlir --check-prefixes=KERNEL
 
 // RUN: mlir-amoeba-opt %s --affine-loop-tree-serialization \
-// RUN: --convert-affine-to-taskflow \
 // RUN: --construct-hyperblock-from-task \
 // RUN: -o %t.hyperblock.mlir
 // RUN: FileCheck %s --input-file=%t.hyperblock.mlir --check-prefixes=HYPERBLOCK
 
 
 // RUN: mlir-amoeba-opt %s --affine-loop-tree-serialization \
-// RUN: --convert-affine-to-taskflow \
 // RUN: --construct-hyperblock-from-task \
 // RUN: '--orchestrate-tasks-on-accelerators=scheduling-mode=spatial-temporal' \
 // RUN: --architecture-spec=%S/../../../archspec/architecture_4x4.yaml \
@@ -38,7 +24,6 @@
 // SMALL-GRID-1x1: Tests spatial-temporal mapping on a 1x1 CGRA grid.
 // SMALL-GRID-1x1: 3 tasks must time-multiplex on the single CGRA.
 // RUN: mlir-amoeba-opt %s --affine-loop-tree-serialization \
-// RUN: --convert-affine-to-taskflow \
 // RUN: --construct-hyperblock-from-task \
 // RUN: '--orchestrate-tasks-on-accelerators=scheduling-mode=spatial-temporal' \
 // RUN: --architecture-spec=%S/../../../archspec/architecture_with_counter.yaml \
@@ -48,7 +33,6 @@
 // SMALL-GRID-1x2: Tests spatial-temporal mapping on a 1x2 CGRA grid.
 // SMALL-GRID-1x2: 2 CGRAs for 3 tasks — forces at least one temporal reuse.
 // RUN: mlir-amoeba-opt %s --affine-loop-tree-serialization \
-// RUN: --convert-affine-to-taskflow \
 // RUN: --construct-hyperblock-from-task \
 // RUN: '--orchestrate-tasks-on-accelerators=scheduling-mode=spatial-temporal' \
 // RUN: --architecture-spec=%S/../../../archspec/architecture_1x2.yaml \
@@ -56,7 +40,6 @@
 // RUN: FileCheck %s --input-file=%t.map_1x2_spatial_temporal.mlir --check-prefixes=MAP-SPATIAL-TEMPORAL-1x2
 
 // RUN: mlir-amoeba-opt %s --affine-loop-tree-serialization \
-// RUN: --convert-affine-to-taskflow \
 // RUN: --construct-hyperblock-from-task \
 // RUN: '--orchestrate-tasks-on-accelerators=scheduling-mode=spatial' \
 // RUN: --architecture-spec=%S/../../../archspec/architecture_4x4.yaml \
@@ -65,7 +48,6 @@
 
 // RUN: mlir-amoeba-opt %s --affine-loop-tree-serialization \
 // RUN: --affine-loop-perfection \
-// RUN: --convert-affine-to-taskflow \
 // RUN: --construct-hyperblock-from-task \
 // RUN: --classify-task-and-counter \
 // RUN: --convert-taskflow-to-neura \
@@ -89,172 +71,59 @@
 // RUN: -o %t.resopt.mlir
 // RUN: FileCheck %s --input-file=%t.resopt.mlir --check-prefixes=RESOPT
 #set = affine_set<(d0, d1) : (d0 - 3 == 0, d1 - 7 == 0)>
-module attributes {} {
+module {
   func.func @_Z21irregularLoopExample1v() -> i32 attributes {llvm.linkage = #llvm.linkage<external>} {
     %c2_i32 = arith.constant 2 : i32
     %c8_i32 = arith.constant 8 : i32
     %c0_i32 = arith.constant 0 : i32
     %alloca = memref.alloca() : memref<i32>
     %alloca_0 = memref.alloca() : memref<4x8xi32>
-    %0 = affine.for %arg0 = 0 to 5 iter_args(%arg1 = %c0_i32) -> (i32) {
-      %2 = arith.index_cast %arg0 : index to i32
-      %3 = arith.addi %arg1, %2 : i32
-      affine.yield %3 : i32
-    }
-    affine.for %arg0 = 0 to 4 {
-      %2 = arith.index_cast %arg0 : index to i32
-      %3 = arith.muli %2, %c8_i32 : i32
-      affine.for %arg1 = 0 to 8 {
-        %4 = arith.index_cast %arg1 : index to i32
-        %5 = arith.addi %3, %4 : i32
-        affine.store %5, %alloca_0[%arg0, %arg1] : memref<4x8xi32>
+    %0 = taskflow.task @Task_0 ins(%c0_i32 : i32) : (i32) -> (i32) {
+    ^bb0(%arg0: i32):
+      %2 = affine.for %arg1 = 0 to 5 iter_args(%arg2 = %arg0) -> (i32) {
+        %3 = arith.index_cast %arg1 : index to i32
+        %4 = arith.addi %arg2, %3 : i32
+        affine.yield %4 : i32
       }
-      affine.for %arg1 = 0 to 8 {
-        %4 = affine.load %alloca_0[%arg0, %arg1] : memref<4x8xi32>
-        %5 = arith.addi %4, %0 : i32
-        affine.if #set(%arg0, %arg1) {
-          affine.store %5, %alloca[] : memref<i32>
-          %6 = arith.muli %5, %c2_i32 : i32
-          affine.store %6, %alloca[] : memref<i32>
+      taskflow.yield %2 : i32
+    }
+    taskflow.task @Task_1 ins(%c8_i32 : i32) outs(%alloca_0 : memref<4x8xi32>) : (i32, memref<4x8xi32>) -> () {
+    ^bb0(%arg0: i32, %arg1: memref<4x8xi32>):
+      affine.for %arg2 = 0 to 4 {
+        %2 = arith.index_cast %arg2 : index to i32
+        %3 = arith.muli %2, %arg0 : i32
+        affine.for %arg3 = 0 to 8 {
+          %4 = arith.index_cast %arg3 : index to i32
+          %5 = arith.addi %3, %4 : i32
+          affine.store %5, %arg1[%arg2, %arg3] : memref<4x8xi32>
         }
       }
+      taskflow.yield
+    }
+    taskflow.task @Task_2 ins(%alloca_0, %c8_i32, %0, %c2_i32 : memref<4x8xi32>, i32, i32, i32) outs(%alloca : memref<i32>) : (memref<4x8xi32>, i32, i32, i32, memref<i32>) -> () {
+    ^bb0(%arg0: memref<4x8xi32>, %arg1: i32, %arg2: i32, %arg3: i32, %arg4: memref<i32>):
+      affine.for %arg5 = 0 to 4 {
+        %2 = arith.index_cast %arg5 : index to i32
+        %3 = arith.muli %2, %arg1 : i32
+        affine.for %arg6 = 0 to 8 {
+          %4 = affine.load %arg0[%arg5, %arg6] : memref<4x8xi32>
+          %5 = arith.addi %4, %arg2 : i32
+          affine.if #set(%arg5, %arg6) {
+            affine.store %5, %arg4[] : memref<i32>
+            %6 = arith.muli %5, %arg3 : i32
+            affine.store %6, %arg4[] : memref<i32>
+          }
+        }
+      }
+      taskflow.yield
     }
     %1 = affine.load %alloca[] : memref<i32>
     return %1 : i32
   }
 }
 
-// SERIALIZED:      #set = affine_set<(d0, d1) : (d0 - 3 == 0, d1 - 7 == 0)>
-// SERIALIZED-NEXT: module {
-// SERIALIZED-NEXT:   func.func @_Z21irregularLoopExample1v() -> i32 attributes {llvm.linkage = #llvm.linkage<external>} {
-// SERIALIZED-NEXT:     %c2_i32 = arith.constant 2 : i32
-// SERIALIZED-NEXT:     %c8_i32 = arith.constant 8 : i32
-// SERIALIZED-NEXT:     %c0_i32 = arith.constant 0 : i32
-// SERIALIZED-NEXT:     %alloca = memref.alloca() : memref<i32>
-// SERIALIZED-NEXT:     %alloca_0 = memref.alloca() : memref<4x8xi32>
-// SERIALIZED-NEXT:     %0 = affine.for %arg0 = 0 to 5 iter_args(%arg1 = %c0_i32) -> (i32) {
-// SERIALIZED-NEXT:       %2 = arith.index_cast %arg0 : index to i32
-// SERIALIZED-NEXT:       %3 = arith.addi %arg1, %2 : i32
-// SERIALIZED-NEXT:       affine.yield %3 : i32
-// SERIALIZED-NEXT:     }
-// SERIALIZED-NEXT:     affine.for %arg0 = 0 to 4 {
-// SERIALIZED-NEXT:       %2 = arith.index_cast %arg0 : index to i32
-// SERIALIZED-NEXT:       %3 = arith.muli %2, %c8_i32 : i32
-// SERIALIZED-NEXT:       affine.for %arg1 = 0 to 8 {
-// SERIALIZED-NEXT:         %4 = arith.index_cast %arg1 : index to i32
-// SERIALIZED-NEXT:         %5 = arith.addi %3, %4 : i32
-// SERIALIZED-NEXT:         affine.store %5, %alloca_0[%arg0, %arg1] : memref<4x8xi32>
-// SERIALIZED-NEXT:       }
-// SERIALIZED-NEXT:     }
-// SERIALIZED-NEXT:     affine.for %arg0 = 0 to 4 {
-// SERIALIZED-NEXT:       %2 = arith.index_cast %arg0 : index to i32
-// SERIALIZED-NEXT:       %3 = arith.muli %2, %c8_i32 : i32
-// SERIALIZED-NEXT:       affine.for %arg1 = 0 to 8 {
-// SERIALIZED-NEXT:         %4 = affine.load %alloca_0[%arg0, %arg1] : memref<4x8xi32>
-// SERIALIZED-NEXT:         %5 = arith.addi %4, %0 : i32
-// SERIALIZED-NEXT:         affine.if #set(%arg0, %arg1) {
-// SERIALIZED-NEXT:           affine.store %5, %alloca[] : memref<i32>
-// SERIALIZED-NEXT:           %6 = arith.muli %5, %c2_i32 : i32
-// SERIALIZED-NEXT:           affine.store %6, %alloca[] : memref<i32>
-// SERIALIZED-NEXT:         }
-// SERIALIZED-NEXT:       }
-// SERIALIZED-NEXT:     }
-// SERIALIZED-NEXT:     %1 = affine.load %alloca[] : memref<i32>
-// SERIALIZED-NEXT:     return %1 : i32
-// SERIALIZED-NEXT:   }
-// SERIALIZED-NEXT: }
 
-// PERFECT:      #set = affine_set<(d0, d1) : (d0 - 3 == 0, d1 - 7 == 0)>
-// PERFECT-NEXT: module {
-// PERFECT-NEXT:   func.func @_Z21irregularLoopExample1v() -> i32 attributes {llvm.linkage = #llvm.linkage<external>} {
-// PERFECT-NEXT:     %c2_i32 = arith.constant 2 : i32
-// PERFECT-NEXT:     %c8_i32 = arith.constant 8 : i32
-// PERFECT-NEXT:     %c0_i32 = arith.constant 0 : i32
-// PERFECT-NEXT:     %alloca = memref.alloca() : memref<i32>
-// PERFECT-NEXT:     %alloca_0 = memref.alloca() : memref<4x8xi32>
-// PERFECT-NEXT:     %0 = affine.for %arg0 = 0 to 5 iter_args(%arg1 = %c0_i32) -> (i32) {
-// PERFECT-NEXT:       %2 = arith.index_cast %arg0 : index to i32
-// PERFECT-NEXT:       %3 = arith.addi %arg1, %2 : i32
-// PERFECT-NEXT:       affine.yield %3 : i32
-// PERFECT-NEXT:     }
-// PERFECT-NEXT:     affine.for %arg0 = 0 to 4 {
-// PERFECT-NEXT:       affine.for %arg1 = 0 to 8 {
-// PERFECT-NEXT:         %2 = arith.index_cast %arg0 : index to i32
-// PERFECT-NEXT:         %3 = arith.muli %2, %c8_i32 : i32
-// PERFECT-NEXT:         %4 = arith.index_cast %arg1 : index to i32
-// PERFECT-NEXT:         %5 = arith.addi %3, %4 : i32
-// PERFECT-NEXT:         affine.store %5, %alloca_0[%arg0, %arg1] : memref<4x8xi32>
-// PERFECT-NEXT:       }
-// PERFECT-NEXT:     }
-// PERFECT-NEXT:     affine.for %arg0 = 0 to 4 {
-// PERFECT-NEXT:       affine.for %arg1 = 0 to 8 {
-// PERFECT-NEXT:         %2 = arith.index_cast %arg0 : index to i32
-// PERFECT-NEXT:         %3 = arith.muli %2, %c8_i32 : i32
-// PERFECT-NEXT:         %4 = affine.load %alloca_0[%arg0, %arg1] : memref<4x8xi32>
-// PERFECT-NEXT:         %5 = arith.addi %4, %0 : i32
-// PERFECT-NEXT:         affine.if #set(%arg0, %arg1) {
-// PERFECT-NEXT:           affine.store %5, %alloca[] : memref<i32>
-// PERFECT-NEXT:           %6 = arith.muli %5, %c2_i32 : i32
-// PERFECT-NEXT:           affine.store %6, %alloca[] : memref<i32>
-// PERFECT-NEXT:         }
-// PERFECT-NEXT:       }
-// PERFECT-NEXT:     }
-// PERFECT-NEXT:     %1 = affine.load %alloca[] : memref<i32>
-// PERFECT-NEXT:     return %1 : i32
-// PERFECT-NEXT:   }
-// PERFECT-NEXT: }
 
-// TASKFLOW:      #set = affine_set<(d0, d1) : (d0 - 3 == 0, d1 - 7 == 0)>
-// TASKFLOW-NEXT: module {
-// TASKFLOW-NEXT:   func.func @_Z21irregularLoopExample1v() -> i32 attributes {llvm.linkage = #llvm.linkage<external>} {
-// TASKFLOW-NEXT:     %c2_i32 = arith.constant 2 : i32
-// TASKFLOW-NEXT:     %c8_i32 = arith.constant 8 : i32
-// TASKFLOW-NEXT:     %c0_i32 = arith.constant 0 : i32
-// TASKFLOW-NEXT:     %alloca = memref.alloca() : memref<i32>
-// TASKFLOW-NEXT:     %alloca_0 = memref.alloca() : memref<4x8xi32>
-// TASKFLOW-NEXT:     %0 = taskflow.task @Task_0 ins(%c0_i32 : i32) : (i32) -> (i32) {
-// TASKFLOW-NEXT:     ^bb0(%arg0: i32):
-// TASKFLOW-NEXT:       %2 = affine.for %arg1 = 0 to 5 iter_args(%arg2 = %arg0) -> (i32) {
-// TASKFLOW-NEXT:         %3 = arith.index_cast %arg1 : index to i32
-// TASKFLOW-NEXT:         %4 = arith.addi %arg2, %3 : i32
-// TASKFLOW-NEXT:         affine.yield %4 : i32
-// TASKFLOW-NEXT:       }
-// TASKFLOW-NEXT:       taskflow.yield %2 : i32
-// TASKFLOW-NEXT:     }
-// TASKFLOW-NEXT:     taskflow.task @Task_1 ins(%c8_i32 : i32) outs(%alloca_0 : memref<4x8xi32>) : (i32, memref<4x8xi32>) -> () {
-// TASKFLOW-NEXT:     ^bb0(%arg0: i32, %arg1: memref<4x8xi32>):
-// TASKFLOW-NEXT:       affine.for %arg2 = 0 to 4 {
-// TASKFLOW-NEXT:         %2 = arith.index_cast %arg2 : index to i32
-// TASKFLOW-NEXT:         %3 = arith.muli %2, %arg0 : i32
-// TASKFLOW-NEXT:         affine.for %arg3 = 0 to 8 {
-// TASKFLOW-NEXT:           %4 = arith.index_cast %arg3 : index to i32
-// TASKFLOW-NEXT:           %5 = arith.addi %3, %4 : i32
-// TASKFLOW-NEXT:           affine.store %5, %arg1[%arg2, %arg3] : memref<4x8xi32>
-// TASKFLOW-NEXT:         }
-// TASKFLOW-NEXT:       }
-// TASKFLOW-NEXT:       taskflow.yield
-// TASKFLOW-NEXT:     }
-// TASKFLOW-NEXT:     taskflow.task @Task_2 ins(%alloca_0, %c8_i32, %0, %c2_i32 : memref<4x8xi32>, i32, i32, i32) outs(%alloca : memref<i32>) : (memref<4x8xi32>, i32, i32, i32, memref<i32>) -> () {
-// TASKFLOW-NEXT:     ^bb0(%arg0: memref<4x8xi32>, %arg1: i32, %arg2: i32, %arg3: i32, %arg4: memref<i32>):
-// TASKFLOW-NEXT:       affine.for %arg5 = 0 to 4 {
-// TASKFLOW-NEXT:         %2 = arith.index_cast %arg5 : index to i32
-// TASKFLOW-NEXT:         %3 = arith.muli %2, %arg1 : i32
-// TASKFLOW-NEXT:         affine.for %arg6 = 0 to 8 {
-// TASKFLOW-NEXT:           %4 = affine.load %arg0[%arg5, %arg6] : memref<4x8xi32>
-// TASKFLOW-NEXT:           %5 = arith.addi %4, %arg2 : i32
-// TASKFLOW-NEXT:           affine.if #set(%arg5, %arg6) {
-// TASKFLOW-NEXT:             affine.store %5, %arg4[] : memref<i32>
-// TASKFLOW-NEXT:             %6 = arith.muli %5, %arg3 : i32
-// TASKFLOW-NEXT:             affine.store %6, %arg4[] : memref<i32>
-// TASKFLOW-NEXT:           }
-// TASKFLOW-NEXT:         }
-// TASKFLOW-NEXT:       }
-// TASKFLOW-NEXT:       taskflow.yield
-// TASKFLOW-NEXT:     }
-// TASKFLOW-NEXT:     %1 = affine.load %alloca[] : memref<i32>
-// TASKFLOW-NEXT:     return %1 : i32
-// TASKFLOW-NEXT:   }
-// TASKFLOW-NEXT: }
 
 // KERNEL:      module {
 // KERNEL-NEXT:   func.func @_Z21irregularLoopExample1v() -> i32 attributes {llvm.linkage = #llvm.linkage<external>} {

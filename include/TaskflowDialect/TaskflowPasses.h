@@ -16,8 +16,6 @@
 namespace mlir {
 namespace taskflow {
 
-void registerTosaToAffineConversionPassPipeline();
-void registerLinalgToAffineConversionPassPipeline();
 void registerTaskflowBufferizationPassPipeline();
 void registerTosaToTaskflowPassPipeline();
 void registerLinalgToTaskflowPassPipeline();

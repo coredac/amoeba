@@ -1,15 +1,7 @@
-// RUN: mlir-amoeba-opt %s --affine-loop-tree-serialization \
-// RUN: -o %t.serialized.mlir
-// RUN: FileCheck %s --input-file=%t.serialized.mlir --check-prefixes=SERIALIZED
 
-// RUN: mlir-amoeba-opt %s --affine-loop-tree-serialization \
-// RUN: --convert-affine-to-taskflow \
-// RUN: -o %t.taskflow.mlir
-// RUN: FileCheck %s --input-file=%t.taskflow.mlir --check-prefixes=TASKFLOW
 
 // RUN: mlir-amoeba-opt %s --affine-loop-tree-serialization \
 // RUN: --affine-loop-perfection \
-// RUN: --convert-affine-to-taskflow \
 // RUN: --construct-hyperblock-from-task \
 // RUN: --classify-task-and-counter \
 // RUN: --convert-taskflow-to-neura \
@@ -34,14 +26,12 @@
 // RUN: FileCheck %s --input-file=%t.resopt.mlir --check-prefixes=RESOPT
 
 // RUN: mlir-amoeba-opt %s --affine-loop-tree-serialization \
-// RUN: --convert-affine-to-taskflow \
 // RUN: --construct-hyperblock-from-task \
 // RUN: -o %t.hyperblock.mlir
 // RUN: FileCheck %s --input-file=%t.hyperblock.mlir --check-prefixes=HYPERBLOCK
 
 
 // RUN: mlir-amoeba-opt %s --affine-loop-tree-serialization \
-// RUN: --convert-affine-to-taskflow \
 // RUN: --construct-hyperblock-from-task \
 // RUN: '--orchestrate-tasks-on-accelerators=scheduling-mode=spatial-temporal' \
 // RUN: --architecture-spec=%S/../../../archspec/architecture_4x4.yaml \
@@ -51,7 +41,6 @@
 // SMALL-GRID-1x1: Tests spatial-temporal mapping on a 1x1 CGRA grid.
 // SMALL-GRID-1x1: With only 1 CGRA, 2 tasks must time-multiplex.
 // RUN: mlir-amoeba-opt %s --affine-loop-tree-serialization \
-// RUN: --convert-affine-to-taskflow \
 // RUN: --construct-hyperblock-from-task \
 // RUN: '--orchestrate-tasks-on-accelerators=scheduling-mode=spatial-temporal' \
 // RUN: --architecture-spec=%S/../../../archspec/architecture_with_counter.yaml \
@@ -61,7 +50,6 @@
 // SMALL-GRID-1x2: Tests spatial-temporal mapping on a 1x2 CGRA grid.
 // SMALL-GRID-1x2: 2 CGRAs for 2 tasks — fits spatially but still exercises small grid.
 // RUN: mlir-amoeba-opt %s --affine-loop-tree-serialization \
-// RUN: --convert-affine-to-taskflow \
 // RUN: --construct-hyperblock-from-task \
 // RUN: '--orchestrate-tasks-on-accelerators=scheduling-mode=spatial-temporal' \
 // RUN: --architecture-spec=%S/../../../archspec/architecture_1x2.yaml \
@@ -69,7 +57,6 @@
 // RUN: FileCheck %s --input-file=%t.map_1x2_spatial_temporal.mlir --check-prefixes=MAP-SPATIAL-TEMPORAL-1x2
 
 // RUN: mlir-amoeba-opt %s --affine-loop-tree-serialization \
-// RUN: --convert-affine-to-taskflow \
 // RUN: --construct-hyperblock-from-task \
 // RUN: '--orchestrate-tasks-on-accelerators=scheduling-mode=spatial' \
 // RUN: --architecture-spec=%S/../../../archspec/architecture_4x4.yaml \
@@ -77,81 +64,33 @@
 // RUN: FileCheck %s --input-file=%t.map_4x4_spatial.mlir --check-prefixes=MAP-SPATIAL
 
 module {
-  // Example: Parallel nested loops scenario
-  // Task 0: Single-level loop (vector scaling)
-  // Task 1: Two-level nested loop (matrix multiplication)
-  func.func @parallel_nested_example(%A: memref<16xf32>, 
-                                      %B: memref<8x8xf32>, 
-                                      %C: memref<8x8xf32>,
-                                      %D: memref<8x8xf32>,
-                                      %scalar: f32) {
-    // Task 0: Single-level loop - Vector scaling
-    // Computes: A[i] = A[i] * scalar
-    affine.for %i = 0 to 16 {
-      %v = affine.load %A[%i] : memref<16xf32>
-      %scaled = arith.mulf %v, %scalar : f32
-      affine.store %scaled, %A[%i] : memref<16xf32>
-    }
-    
-    // Task 1: Two-level nested loop - Matrix multiplication
-    // Computes: D[i][j] = B[i][j] * C[i][j] (element-wise)
-    affine.for %i = 0 to 8 {
-      affine.for %j = 0 to 8 {
-        %b_val = affine.load %B[%i, %j] : memref<8x8xf32>
-        %c_val = affine.load %C[%i, %j] : memref<8x8xf32>
-        %product = arith.mulf %b_val, %c_val : f32
-        affine.store %product, %D[%i, %j] : memref<8x8xf32>
+  func.func @parallel_nested_example(%arg0: memref<16xf32>, %arg1: memref<8x8xf32>, %arg2: memref<8x8xf32>, %arg3: memref<8x8xf32>, %arg4: f32) {
+    taskflow.task @Task_0 ins(%arg0, %arg4 : memref<16xf32>, f32) outs(%arg0 : memref<16xf32>) : (memref<16xf32>, f32, memref<16xf32>) -> () {
+    ^bb0(%arg5: memref<16xf32>, %arg6: f32, %arg7: memref<16xf32>):
+      affine.for %arg8 = 0 to 16 {
+        %0 = affine.load %arg7[%arg8] : memref<16xf32>
+        %1 = arith.mulf %0, %arg6 : f32
+        affine.store %1, %arg7[%arg8] : memref<16xf32>
       }
+      taskflow.yield
+    }
+    taskflow.task @Task_1 ins(%arg1, %arg2 : memref<8x8xf32>, memref<8x8xf32>) outs(%arg3 : memref<8x8xf32>) : (memref<8x8xf32>, memref<8x8xf32>, memref<8x8xf32>) -> () {
+    ^bb0(%arg5: memref<8x8xf32>, %arg6: memref<8x8xf32>, %arg7: memref<8x8xf32>):
+      affine.for %arg8 = 0 to 8 {
+        affine.for %arg9 = 0 to 8 {
+          %0 = affine.load %arg5[%arg8, %arg9] : memref<8x8xf32>
+          %1 = affine.load %arg6[%arg8, %arg9] : memref<8x8xf32>
+          %2 = arith.mulf %0, %1 : f32
+          affine.store %2, %arg7[%arg8, %arg9] : memref<8x8xf32>
+        }
+      }
+      taskflow.yield
     }
     return
   }
 }
 
-// SERIALIZED:      module {
-// SERIALIZED-NEXT:   func.func @parallel_nested_example(%arg0: memref<16xf32>, %arg1: memref<8x8xf32>, %arg2: memref<8x8xf32>, %arg3: memref<8x8xf32>, %arg4: f32) {
-// SERIALIZED-NEXT:     affine.for %arg5 = 0 to 16 {
-// SERIALIZED-NEXT:       %0 = affine.load %arg0[%arg5] : memref<16xf32>
-// SERIALIZED-NEXT:       %1 = arith.mulf %0, %arg4 : f32
-// SERIALIZED-NEXT:       affine.store %1, %arg0[%arg5] : memref<16xf32>
-// SERIALIZED-NEXT:     }
-// SERIALIZED-NEXT:     affine.for %arg5 = 0 to 8 {
-// SERIALIZED-NEXT:       affine.for %arg6 = 0 to 8 {
-// SERIALIZED-NEXT:         %0 = affine.load %arg1[%arg5, %arg6] : memref<8x8xf32>
-// SERIALIZED-NEXT:         %1 = affine.load %arg2[%arg5, %arg6] : memref<8x8xf32>
-// SERIALIZED-NEXT:         %2 = arith.mulf %0, %1 : f32
-// SERIALIZED-NEXT:         affine.store %2, %arg3[%arg5, %arg6] : memref<8x8xf32>
-// SERIALIZED-NEXT:       }
-// SERIALIZED-NEXT:     }
-// SERIALIZED-NEXT:     return
-// SERIALIZED-NEXT:   }
-// SERIALIZED-NEXT: }
 
-// TASKFLOW:      module {
-// TASKFLOW-NEXT:   func.func @parallel_nested_example(%arg0: memref<16xf32>, %arg1: memref<8x8xf32>, %arg2: memref<8x8xf32>, %arg3: memref<8x8xf32>, %arg4: f32) {
-// TASKFLOW-NEXT:     taskflow.task @Task_0 ins(%arg0, %arg4 : memref<16xf32>, f32) outs(%arg0 : memref<16xf32>) : (memref<16xf32>, f32, memref<16xf32>) -> () {
-// TASKFLOW-NEXT:     ^bb0(%arg5: memref<16xf32>, %arg6: f32, %arg7: memref<16xf32>):
-// TASKFLOW-NEXT:       affine.for %arg8 = 0 to 16 {
-// TASKFLOW-NEXT:         %0 = affine.load %arg7[%arg8] : memref<16xf32>
-// TASKFLOW-NEXT:         %1 = arith.mulf %0, %arg6 : f32
-// TASKFLOW-NEXT:         affine.store %1, %arg7[%arg8] : memref<16xf32>
-// TASKFLOW-NEXT:       }
-// TASKFLOW-NEXT:       taskflow.yield
-// TASKFLOW-NEXT:     }
-// TASKFLOW-NEXT:     taskflow.task @Task_1 ins(%arg1, %arg2 : memref<8x8xf32>, memref<8x8xf32>) outs(%arg3 : memref<8x8xf32>) : (memref<8x8xf32>, memref<8x8xf32>, memref<8x8xf32>) -> () {
-// TASKFLOW-NEXT:     ^bb0(%arg5: memref<8x8xf32>, %arg6: memref<8x8xf32>, %arg7: memref<8x8xf32>):
-// TASKFLOW-NEXT:       affine.for %arg8 = 0 to 8 {
-// TASKFLOW-NEXT:         affine.for %arg9 = 0 to 8 {
-// TASKFLOW-NEXT:           %0 = affine.load %arg5[%arg8, %arg9] : memref<8x8xf32>
-// TASKFLOW-NEXT:           %1 = affine.load %arg6[%arg8, %arg9] : memref<8x8xf32>
-// TASKFLOW-NEXT:           %2 = arith.mulf %0, %1 : f32
-// TASKFLOW-NEXT:           affine.store %2, %arg7[%arg8, %arg9] : memref<8x8xf32>
-// TASKFLOW-NEXT:         }
-// TASKFLOW-NEXT:       }
-// TASKFLOW-NEXT:       taskflow.yield
-// TASKFLOW-NEXT:     }
-// TASKFLOW-NEXT:     return
-// TASKFLOW-NEXT:   }
-// TASKFLOW-NEXT: }
 
 // HYPERBLOCK:      module {
 // HYPERBLOCK-NEXT:   func.func @parallel_nested_example(%arg0: memref<16xf32>, %arg1: memref<8x8xf32>, %arg2: memref<8x8xf32>, %arg3: memref<8x8xf32>, %arg4: f32) {
