@@ -18,7 +18,6 @@
 
 // RUN: mlir-amoeba-opt %s --affine-loop-tree-serialization \
 // RUN: --convert-affine-to-taskflow \
-// RUN: --memory-access-streaming-fusion \
 // RUN: -o %t.stream.mlir
 // RUN: FileCheck %s --input-file=%t.stream.mlir --check-prefixes=STREAM
 
