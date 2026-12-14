@@ -137,21 +137,14 @@ static BoundKind classifyCounterBoundValue(Value v, TaskflowTaskOp task_op) {
     return BoundKind::DynamicBound;
   }
 
-  // Block args layout: [dep_read_in…] [dep_write_in…] [value_inputs…]
-  unsigned num_dep_read = task_op.getWillReads().size();
-  unsigned num_dep_write = task_op.getWillWrites().size();
-  unsigned value_input_start = num_dep_read + num_dep_write;
+  // Entry block arguments map 1-to-1 to `(ins..., outs...)`.
   unsigned arg_idx = block_arg.getArgNumber();
-
-  assert(arg_idx >= value_input_start &&
-         "counter bound is a memref dependency block arg — IR is malformed");
-
-  unsigned vi_idx = arg_idx - value_input_start;
-  auto value_inputs = task_op.getValueInputs();
-  assert(vi_idx < value_inputs.size() &&
-         "counter bound block arg index out of range of value inputs");
-
-  return classifyOuterValue(value_inputs[vi_idx]);
+  assert(arg_idx < task_op->getNumOperands() &&
+         "counter bound block arg index out of range of task operands");
+  Value outer_val = task_op->getOperand(arg_idx);
+  assert(!isa<BaseMemRefType>(outer_val.getType()) &&
+         "counter bound is a memref block arg — IR is malformed");
+  return classifyOuterValue(outer_val);
 }
 
 // Returns the drive-pattern class implied by a counter's lb/ub/step operands.
