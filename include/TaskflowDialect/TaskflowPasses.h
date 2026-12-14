@@ -16,7 +16,7 @@ namespace taskflow {
 
 void registerTosaToAffineConversionPassPipeline();
 void registerLinalgToAffineConversionPassPipeline();
-void registerTensorTaskflowBufferizationPassPipeline();
+void registerTaskflowBufferizationPassPipeline();
 
 // Passes defined in TaskflowPasses.td
 #define GEN_PASS_DECL

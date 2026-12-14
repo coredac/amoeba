@@ -110,9 +110,9 @@ void mlir::taskflow::registerLinalgToAffineConversionPassPipeline() {
 
 // Lowers pre-bufferized tensor-level Taskflow IR to post-bufferized
 // memref-level Taskflow IR using MLIR's One-Shot Bufferization pass.
-void mlir::taskflow::registerTensorTaskflowBufferizationPassPipeline() {
+void mlir::taskflow::registerTaskflowBufferizationPassPipeline() {
   PassPipelineRegistration<>(
-      "tensor-taskflow-bufferization",
+      "taskflow-bufferization",
       "Bufferizes tensor-level Taskflow IR to memref-level Taskflow IR.",
       [](OpPassManager &pm) {
         OneShotBufferizationOptions bufferization_options;

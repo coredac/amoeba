@@ -1,6 +1,6 @@
 // RUN: mlir-amoeba-opt --one-shot-bufferize='bufferize-function-boundaries=1 function-boundary-type-conversion=identity-layout-map' %s -o %t.buf.mlir
 // RUN: FileCheck %s --input-file=%t.buf.mlir
-// RUN: mlir-amoeba-opt --tensor-taskflow-bufferization --convert-linalg-to-affine-loops %s -o %t.affine.mlir
+// RUN: mlir-amoeba-opt --taskflow-bufferization --convert-linalg-to-affine-loops %s -o %t.affine.mlir
 // RUN: FileCheck %s --input-file=%t.affine.mlir --check-prefix=AFFINE
 
 // 1. Single tensor task with inner tensor.empty -> hoisted memref.alloc + ins/outs.

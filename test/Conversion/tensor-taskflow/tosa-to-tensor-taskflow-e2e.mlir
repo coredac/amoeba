@@ -1,6 +1,6 @@
 // RUN: mlir-amoeba-opt --pass-pipeline='builtin.module(func.func(tosa-infer-shapes,tosa-make-broadcastable,tosa-to-linalg-named,tosa-to-linalg,tosa-to-arith,tosa-to-tensor),convert-linalg-to-taskflow)' %s -o %t.tensor.mlir
 // RUN: FileCheck %s --input-file=%t.tensor.mlir --check-prefix=TENSOR
-// RUN: mlir-amoeba-opt --pass-pipeline='builtin.module(func.func(tosa-infer-shapes,tosa-make-broadcastable,tosa-to-linalg-named,tosa-to-linalg,tosa-to-arith,tosa-to-tensor),convert-linalg-to-taskflow,tensor-taskflow-bufferization,func.func(convert-linalg-to-affine-loops))' %s -o %t.memref.mlir
+// RUN: mlir-amoeba-opt --pass-pipeline='builtin.module(func.func(tosa-infer-shapes,tosa-make-broadcastable,tosa-to-linalg-named,tosa-to-linalg,tosa-to-arith,tosa-to-tensor),convert-linalg-to-taskflow,taskflow-bufferization,func.func(convert-linalg-to-affine-loops))' %s -o %t.memref.mlir
 // RUN: FileCheck %s --input-file=%t.memref.mlir --check-prefix=MEMREF
 
 // End-to-end flow from neura#335:

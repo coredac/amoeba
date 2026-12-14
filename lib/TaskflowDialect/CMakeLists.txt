@@ -17,4 +17,5 @@ add_mlir_dialect_library(MLIRTaskflow
         MLIRViewLikeInterface
 )
 
+add_subdirectory(Interfaces)
 add_subdirectory(Transforms)

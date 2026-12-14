@@ -32,7 +32,7 @@
 //     }
 //===----------------------------------------------------------------------===//
 
-#include "TaskflowDialect/Transforms/BufferizableOpInterfaceImpl.h"
+#include "TaskflowDialect/Interfaces/BufferizableOpInterfaceImpl.h"
 
 #include "TaskflowDialect/TaskflowDialect.h"
 #include "TaskflowDialect/TaskflowOps.h"
