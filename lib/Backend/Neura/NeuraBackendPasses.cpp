@@ -9,9 +9,8 @@ using namespace mlir;
 void mlir::amoeba::neura::registerTaskflowConversionPassPipeline() {
   PassPipelineRegistration<>(
       "taskflow-conversion",
-      "Convert affine IR through Taskflow to the Neura backend.",
+      "Convert post-bufferized Taskflow IR to the Neura backend.",
       [](OpPassManager &pm) {
-        pm.addPass(mlir::createConvertAffineToTaskflowPass());
         pm.addPass(
             mlir::amoeba::neura::createConstructHyperblockFromTaskPass());
         pm.addPass(

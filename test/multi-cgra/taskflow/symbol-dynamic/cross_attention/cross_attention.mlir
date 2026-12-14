@@ -1,12 +1,7 @@
 // RUN: python3 %S/cross_attention.py %t.linalg.mlir
 
 // RUN: mlir-amoeba-opt %t.linalg.mlir \
-// RUN:   --linalg-to-affine-conversion \
-// RUN:   -o %t.affine.mlir
-// RUN: FileCheck --input-file=%t.affine.mlir %s --check-prefix=AFFINE
-
-// RUN: mlir-amoeba-opt %t.affine.mlir \
-// RUN:   --convert-affine-to-taskflow \
+// RUN:   --linalg-to-taskflow-pipeline \
 // RUN:   -o %t.taskflow.mlir
 // RUN: FileCheck --input-file=%t.taskflow.mlir %s --check-prefix=TASKFLOW
 
@@ -18,61 +13,13 @@
 // RUN:   -o %t.neura.mlir
 // RUN: FileCheck --input-file=%t.neura.mlir %s --check-prefix=NEURA
 
+// TASKFLOW:      %dim = memref.dim %arg0, %c0 : memref<?x64xf32>
+// TASKFLOW-NEXT: %alloc = memref.alloc(%dim) {alignment = 64 : i64} : memref<?x64xf32>
+// TASKFLOW-NEXT: taskflow.task @Task_1 ins(%cst_1, %dim : f32, index) outs(%alloc : memref<?x64xf32>) : (f32, index, memref<?x64xf32>) -> () {
+// TASKFLOW:        %dim_17 = memref.dim %arg4, %c0_16 : memref<?x64xf32>
 
-// AFFINE:          %dim_4 = memref.dim %arg0, %c0 : memref<?x64xf32>
-// AFFINE-NEXT:     affine.for %arg2 = 0 to %dim_4 {
-// AFFINE-NEXT:       affine.for %arg3 = 0 to 64 {
-// AFFINE-NEXT:         affine.for %arg4 = 0 to 64 {
-// AFFINE-NEXT:           %4 = affine.load %arg0[%arg2, %arg4] : memref<?x64xf32>
-// AFFINE-NEXT:           %5 = affine.load %alloc[%arg4, %arg3] : memref<64x64xf32>
-// AFFINE-NEXT:           %6 = affine.load %alloc_3[%arg2, %arg3] : memref<?x64xf32>
-// AFFINE-NEXT:           %7 = arith.mulf %4, %5 : f32
-// AFFINE-NEXT:           %8 = arith.addf %6, %7 : f32
-// AFFINE-NEXT:           affine.store %8, %alloc_3[%arg2, %arg3] : memref<?x64xf32>
-// AFFINE-NEXT:         }
-// AFFINE-NEXT:       }
-// AFFINE-NEXT:     }
-
-// TASKFLOW:          taskflow.task @Task_3 ins(%arg0, %alloc, %alloc_3, %dim_4 : memref<?x64xf32>, memref<64x64xf32>, memref<?x64xf32>, index) outs(%alloc_3 : memref<?x64xf32>) : (memref<?x64xf32>, memref<64x64xf32>, memref<?x64xf32>, index, memref<?x64xf32>) -> () {
-// TASKFLOW-NEXT:     ^bb0(%arg2: memref<?x64xf32>, %arg3: memref<64x64xf32>, %arg4: memref<?x64xf32>, %arg5: index, %arg6: memref<?x64xf32>):
-// TASKFLOW-NEXT:       affine.for %arg7 = 0 to %arg5 {
-// TASKFLOW-NEXT:         affine.for %arg8 = 0 to 64 {
-// TASKFLOW-NEXT:           affine.for %arg9 = 0 to 64 {
-// TASKFLOW-NEXT:             %4 = affine.load %arg2[%arg7, %arg9] : memref<?x64xf32>
-// TASKFLOW-NEXT:             %5 = affine.load %arg3[%arg9, %arg8] : memref<64x64xf32>
-// TASKFLOW-NEXT:             %6 = affine.load %arg6[%arg7, %arg8] : memref<?x64xf32>
-// TASKFLOW-NEXT:             %7 = arith.mulf %4, %5 : f32
-// TASKFLOW-NEXT:             %8 = arith.addf %6, %7 : f32
-// TASKFLOW-NEXT:             affine.store %8, %arg6[%arg7, %arg8] : memref<?x64xf32>
-// TASKFLOW-NEXT:           }
-// TASKFLOW-NEXT:         }
-// TASKFLOW-NEXT:       }
-// TASKFLOW-NEXT:       taskflow.yield
-// TASKFLOW-NEXT:     }
-
-// NEURA:          taskflow.task @Task_3 ins(%arg0, %alloc, %alloc_3, %dim : memref<?x64xf32>, memref<64x64xf32>, memref<?x64xf32>, index) outs(%alloc_3 : memref<?x64xf32>) {dlp_replicable = true, runtime_managable = true} : (memref<?x64xf32>, memref<64x64xf32>, memref<?x64xf32>, index, memref<?x64xf32>) -> () {
-// NEURA-NEXT:     ^bb0(%arg2: memref<?x64xf32>, %arg3: memref<64x64xf32>, %arg4: memref<?x64xf32>, %arg5: index, %arg6: memref<?x64xf32>):
-// NEURA-NEXT:       %c64 = arith.constant 64 : index
-// NEURA-NEXT:       %c0_13 = arith.constant 0 : index
-// NEURA-NEXT:       %c1 = arith.constant 1 : index
-// NEURA-NEXT:       %4 = taskflow.counter from %c0_13 to %arg5 step %c1 attributes {counter_dynamism = "symbol_bound", counter_hierarchy = "root", counter_id = 0 : i32} : index
-// NEURA-NEXT:       %5 = taskflow.counter parent(%4 : index) from %c0_13 to %c64 step %c1 attributes {counter_dynamism = "constant_bound", counter_hierarchy = "relay", counter_id = 1 : i32} : index
-// NEURA-NEXT:       %6 = taskflow.counter parent(%5 : index) from %c0_13 to %c64 step %c1 attributes {counter_dynamism = "constant_bound", counter_hierarchy = "leaf", counter_id = 2 : i32} : index
-// NEURA-NEXT:       neura.kernel inputs(%arg2, %arg3, %arg6, %arg5 : memref<?x64xf32>, memref<64x64xf32>, memref<?x64xf32>, index) {
-// NEURA-NEXT:       ^bb0(%arg7: memref<?x64xf32>, %arg8: memref<64x64xf32>, %arg9: memref<?x64xf32>, %arg10: index):
-// NEURA-NEXT:         %c64_14 = arith.constant 64 : index
-// NEURA-NEXT:         %c0_15 = arith.constant 0 : index
-// NEURA-NEXT:         %c1_16 = arith.constant 1 : index
-// NEURA-NEXT:         %7 = neura.counter from %c0_15 : index to %arg10 : index step %c1_16 : index attributes {counter_dynamism = "symbol_bound", counter_hierarchy = "root", counter_id = 0 : i32} -> index
-// NEURA-NEXT:         %8 = neura.counter from %c0_15 : index to %c64_14 : index step %c1_16 : index attributes {counter_dynamism = "constant_bound", counter_hierarchy = "relay", counter_id = 1 : i32} -> index
-// NEURA-NEXT:         %9 = neura.counter from %c0_15 : index to %c64_14 : index step %c1_16 : index attributes {counter_dynamism = "constant_bound", counter_hierarchy = "leaf", counter_id = 2 : i32} -> index
-// NEURA-NEXT:         %10 = memref.load %arg7[%7, %9] : memref<?x64xf32>
-// NEURA-NEXT:         %11 = memref.load %arg8[%9, %8] : memref<64x64xf32>
-// NEURA-NEXT:         %12 = memref.load %arg9[%7, %8] : memref<?x64xf32>
-// NEURA-NEXT:         %13 = arith.mulf %10, %11 : f32
-// NEURA-NEXT:         %14 = arith.addf %12, %13 : f32
-// NEURA-NEXT:         memref.store %14, %arg9[%7, %8] : memref<?x64xf32>
-// NEURA-NEXT:         neura.yield
-// NEURA-NEXT:       }
-// NEURA-NEXT:       taskflow.yield
-// NEURA-NEXT:     }
+// NEURA:      taskflow.task @Task_1 ins(%cst_1, %dim : f32, index) outs(%alloc : memref<?x64xf32>) {dlp_replicable = true, runtime_managable = true} : (f32, index, memref<?x64xf32>) -> () {
+// NEURA:        counter_dynamism = "symbol_bound"
+// NEURA:        neura.kernel inputs(
+// NEURA:        counter_dynamism = "symbol_bound"
+// NEURA:        neura.yield

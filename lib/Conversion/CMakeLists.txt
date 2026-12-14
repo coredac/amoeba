@@ -1,7 +1,7 @@
 get_property(dialect_libs GLOBAL PROPERTY MLIR_DIALECT_LIBS)
 
-add_subdirectory(AffineToTaskflow)
 add_subdirectory(LinalgToTaskflow)
+add_subdirectory(MemRefToAffine)
 
 add_library(MLIRAmoebaConversion INTERFACE)
 
@@ -12,7 +12,7 @@ target_link_libraries(MLIRAmoebaConversion INTERFACE
   MLIRPass
   MLIRSupport
   MLIRTransforms
-  MLIRAffineToTaskflowPass
   MLIRLinalgToTaskflowPass
+  MLIRMemRefToAffinePass
   ${dialect_libs}
 )

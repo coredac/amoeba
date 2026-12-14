@@ -5,6 +5,41 @@
 
 include "mlir/Pass/PassBase.td"
 
+def FuseTask : Pass<"fuse-task", "ModuleOp"> {
+  let summary =
+      "Fuse pre-bufferized tensor Taskflow tasks with Neura MII cost modeling";
+  let description = [{
+    Fuses pre-bufferized tensor-level taskflow.task operations across pure SSA
+    tensor edges using speculative Neura lowering and hardware ResMII/RecMII
+    profitability evaluation on an isolated scratch ModuleOp.
+
+    Supports producer-consumer fusion, shared-input sibling fusion, and optional
+    independent parallel co-execution fusion while rejecting merges whose fused
+    dataflow graph inflates CGRA initiation interval beyond profitable bounds.
+  }];
+  let options = [
+    Option<"enableProducerConsumer", "enable-producer-consumer", "bool",
+           "true", "Enable producer-consumer tensor task fusion.">,
+    Option<"enableSiblingFusion", "enable-sibling-fusion", "bool",
+           "true", "Enable shared-input sibling tensor task fusion.">,
+    Option<"enableUtilizationFusion", "enable-utilization-fusion", "bool",
+           "false", "Enable independent parallel task co-execution fusion.">
+  ];
+  let constructor = "::mlir::amoeba::neura::createFuseTaskPass()";
+  let dependentDialects = ["mlir::LLVM::LLVMDialect",
+                           "mlir::affine::AffineDialect",
+                           "mlir::arith::ArithDialect",
+                           "mlir::bufferization::BufferizationDialect",
+                           "mlir::cf::ControlFlowDialect",
+                           "mlir::func::FuncDialect",
+                           "mlir::linalg::LinalgDialect",
+                           "mlir::memref::MemRefDialect",
+                           "mlir::neura::NeuraDialect",
+                           "mlir::scf::SCFDialect",
+                           "mlir::taskflow::TaskflowDialect",
+                           "mlir::tensor::TensorDialect"];
+}
+
 def ConvertTaskflowToNeura : Pass<"convert-taskflow-to-neura", "ModuleOp"> {
   let summary = "Convert Taskflow operations to neura.kernel";
   let description = [{
@@ -70,39 +105,32 @@ def OrchestrateTasksOnAccelerators
       "::mlir::amoeba::neura::createOrchestrateTasksOnAcceleratorsPass()";
 }
 
-def FuseTask : Pass<"fuse-task", "func::FuncOp"> {
-  let summary = "Fuse Taskflow tasks using Neura profitability metrics";
-  let description = [{
-    Applies producer-consumer and sibling fusion strategies. Profitability is
-    evaluated with Neura lowering and MII metrics.
-  }];
-  let constructor = "::mlir::amoeba::neura::createFuseTaskPass()";
-  let dependentDialects = ["mlir::LLVM::LLVMDialect",
-                           "mlir::func::FuncDialect",
-                           "mlir::arith::ArithDialect",
-                           "mlir::memref::MemRefDialect",
-                           "mlir::neura::NeuraDialect",
-                           "mlir::taskflow::TaskflowDialect"];
-}
-
 def ResourceAwareTaskOptimization
     : Pass<"resource-aware-task-optimization", "func::FuncOp"> {
   let summary =
-      "Optimize Taskflow resource allocation for the Neura CGRA backend";
+      "Allocate spatial CGRA resources to critical-path Taskflow bottlenecks";
   let description = [{
-    Balances pipeline latency and fuses independent tasks for Neura CGRA
-    utilization. Compiled estimation runs the Neura lowering and mapping
-    flow; analytical estimation uses ResMII/RecMII estimates.
+    Balances multi-CGRA pipeline latency by assigning additional CGRA spatial
+    shapes to critical-path bottleneck tasks on lowered Neura kernels. Compiled
+    estimation runs the Neura lowering and mapping flow; analytical estimation
+    uses ResMII and RecMII estimates.
   }];
-  let options = [Option<
-      "estimationMode", "estimation-mode", "std::string",
-      /*default=*/"\"compiled\"",
-      "Profiling mode: 'compiled' runs Neura lowering and mapping; "
-      "'analytical' uses ResMII/RecMII estimates.">];
+  let options = [
+    Option<"estimationMode", "estimation-mode", "std::string",
+           /*default=*/"\"compiled\"",
+           "Profiling mode: 'compiled' runs Neura lowering and mapping; "
+           "'analytical' uses ResMII and RecMII estimates.">,
+    Option<"balanceSkipMapper", "balance-skip-mapper", "bool",
+           /*default=*/"true",
+           "Skip full Neura mapper during iterative balance probes and use "
+           "analytical ResMII and RecMII estimates.">
+  ];
   let constructor =
       "::mlir::amoeba::neura::createResourceAwareTaskOptimizationPass()";
-  let dependentDialects = ["mlir::affine::AffineDialect",
-                           "mlir::func::FuncDialect"];
+  let dependentDialects = ["mlir::func::FuncDialect",
+                           "mlir::memref::MemRefDialect",
+                           "mlir::neura::NeuraDialect",
+                           "mlir::taskflow::TaskflowDialect"];
 }
 
 #endif // AMOEBA_BACKEND_NEURA_PASSES_TD

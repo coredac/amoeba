@@ -8,9 +8,21 @@ add_mlir_library(MLIRAmoebaNeuraOptimizations
   MLIRAmoebaNeuraBackendPassesIncGen
 
   LINK_LIBS PUBLIC
+  MLIRAmoebaConversion
   MLIRAmoebaNeuraConversion
   MLIRAmoebaNeuraTransforms
+  MLIRAffineToStandard
+  MLIRAffineTransforms
+  MLIRArithTransforms
+  MLIRBufferizationTransforms
+  MLIRControlFlowToLLVM
+  MLIRLinalgTransforms
+  MLIRMemRefTransforms
+  MLIRSCFToControlFlow
   MLIRTaskflow
+  MLIRTaskflowBufferizableOpInterfaceImpl
+  MLIRTaskflowTransforms
+  MLIRTensorTransforms
   MLIRNeura
   MLIRNeuraTransforms
   MLIRNeuraConversion

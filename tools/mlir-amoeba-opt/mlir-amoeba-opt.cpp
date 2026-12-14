@@ -60,9 +60,9 @@ int main(int argc, char **argv) {
   mlir::registerAmoebaConversionPasses();
   mlir::registerViewOpGraphPass();
   mlir::taskflow::registerPasses();
-  mlir::taskflow::registerTosaToAffineConversionPassPipeline();
-  mlir::taskflow::registerLinalgToAffineConversionPassPipeline();
   mlir::taskflow::registerTaskflowBufferizationPassPipeline();
+  mlir::taskflow::registerTosaToTaskflowPassPipeline();
+  mlir::taskflow::registerLinalgToTaskflowPassPipeline();
 
   // Register all standard conversion passes
   mlir::registerConversionPasses();
