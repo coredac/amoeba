@@ -58,19 +58,10 @@ RoutingCriticalPathOrchestration::computeRoutingCriticalPathPriority(
     (void)successors[task.getOperation()];
   }
 
-  for (TaskflowTaskOp consumer : tasks) {
-    Operation *consumer_op = consumer.getOperation();
-    auto addProducerFromValue = [&](Value value) {
-      if (auto producer = value.getDefiningOp<TaskflowTaskOp>()) {
-        addDependencyEdge(successors, producer.getOperation(), consumer_op);
-      }
-    };
-
-    for (Value value_input : consumer.getValueInputs()) {
-      addProducerFromValue(value_input);
-    }
-    for (Value operand : consumer->getOperands()) {
-      addProducerFromValue(operand);
+  for (Block &block : func.getBlocks()) {
+    for (auto [producer, consumer] : collectBlockTaskDependencies(block)) {
+      addDependencyEdge(successors, producer.getOperation(),
+                        consumer.getOperation());
     }
   }
 

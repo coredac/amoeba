@@ -14,6 +14,7 @@ namespace mlir {
 #include "Conversion/AmoebaConversionPasses.h.inc"
 
 // Taskflow conversion passes.
+std::unique_ptr<mlir::Pass> createConvertLinalgToTaskflowPass();
 std::unique_ptr<mlir::Pass> createConvertAffineToTaskflowPass();
 
 // MemRef subview and copy conversion passes.

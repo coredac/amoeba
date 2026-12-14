@@ -25,89 +25,186 @@ class TaskflowOpBase<string mnemonic, list<Trait> traits = []>
 def TaskflowTaskOp
     : TaskflowOpBase<
           "task", [IsolatedFromAbove, AutomaticAllocationScope,
-                   AttrSizedOperandSegments, AttrSizedResultSegments,
+                   AttrSizedOperandSegments,
                    SingleBlockImplicitTerminator<"TaskflowYieldOp">,
                    NativeOpTrait<"AffineScope">]> {
   let summary = "Computation task operation within a Taskflow graph.";
 
   let description = [{
-    Represents a computational task that consumes and produces explicit
-    dependence-state SSA values. Tasks are isolated from their surrounding scope
-    and can only communicate through these explicit dependencies.
+    Represents an isolated computational task in a Taskflow graph using a
+    Linalg-style ins / outs interface across two cleanly separated levels of
+    abstraction:
 
-    Tasks has two types of inputs/outputs:
-    1. Memory dependence states: memref SSA versions that the task reads or
-       writes. The done_reads and done_writes results still refer to the same
-       underlying memrefs, but represent the states after this task has observed
-       or modified them.
-    2. Value dependencies: SSA values from producer tasks
+    1. Pre-bufferized (tensor-level) Taskflow:
+       Read-only tensor and scalar SSA inputs are passed through ins(...),
+       outs(...) is empty, and computed tensor and scalar SSA outputs are
+       returned as task results via taskflow.yield.
 
-    The `original_read_memrefs` and `original_write_memrefs` operands record
-    the actual original memrefs that this task accesses. These operands keep
-    the memory identity separate from the dependence-state SSA value, enabling
-    dependence analysis and data placement for multi-CGRA mapping.
+    2. Post-bufferized (memref-level) Taskflow:
+       Every memref operand directly references a physical memory buffer (such
+       as a memref.alloc buffer or function argument). Read buffers and scalar
+       inputs are passed through ins(...), written buffers are passed through
+       outs(...), and only non-memref scalar results (if any) are returned by
+       the task.
 
-    Example:
-      // Memory state inputs: %mem_state, %out_state. Value input: %val.
-      $out_mem, %out_val = taskflow.task "Task_0"
-        will_reads(%mem_state : memref<4xi32>)
-        will_writes(%out_state : memref<?xi32>)
-        value_inputs(%val : i32)
-        [original_read_memrefs(%arg0 : memref<?x8x6xi32>),
-         original_write_memrefs(%arg5 : memref<?xi32>)] {
-      ^bb0(%a0: memref<4xi32>, %a1: memref<?xi32>, %a2: i32):
+    The two levels are kept strictly separate: task results must never have
+    memref types, and a single task cannot mix tensor value semantics with
+    memref buffer operands.
+
+    Pre-bufferized (tensor-level) example:
+      %out = taskflow.task @Task_0
+        ins(%a, %b : tensor<16xf32>, tensor<16xf32>)
+        : (tensor<16xf32>, tensor<16xf32>) -> (tensor<16xf32>) {
+      ^bb0(%in0: tensor<16xf32>, %in1: tensor<16xf32>):
+        %empty = tensor.empty() : tensor<16xf32>
+        %res = linalg.add ins(%in0, %in1 : tensor<16xf32>, tensor<16xf32>)
+                          outs(%empty : tensor<16xf32>) -> tensor<16xf32>
+        taskflow.yield %res : tensor<16xf32>
+      }
+
+    Post-bufferized (memref-level) example:
+      taskflow.task @Task_0
+        ins(%mem_in, %val : memref<4xi32>, i32)
+        outs(%mem_out : memref<?xi32>)
+        : (memref<4xi32>, i32, memref<?xi32>) -> () {
+      ^bb0(%a0: memref<4xi32>, %a1: i32, %a2: memref<?xi32>):
         affine.for %i = 0 to 4 {
           %v = affine.load %a0[%i] : memref<4xi32>
-          %sum = arith.addi %v, %a2 : i32
-          affine.store %sum, %a1[%i] : memref<?xi32>
+          %sum = arith.addi %v, %a1 : i32
+          affine.store %sum, %a2[%i] : memref<?xi32>
         }
-        taskflow.yield done_reads(%a0 : memref<4xi32>) done_writes(%a1 : memref<?xi32>) values(%a2 : i32)
-      } : (memref<4xi32>, memref<?xi32>, i32) -> (memref<4xi32>, memref<?xi32>, i32)
+        taskflow.yield
+      }
   }];
 
-  let arguments = (ins Variadic<AnyMemRef>:$will_reads,
-      Variadic<AnyMemRef>:$will_writes, Variadic<AnyType>:$value_inputs,
-      StrAttr:$task_name, Variadic<AnyMemRef>:$original_read_memrefs,
-      Variadic<AnyMemRef>:$original_write_memrefs);
+  let arguments = (ins Variadic<AnyType>:$inputs,
+      Variadic<AnyMemRef>:$outputs,
+      StrAttr:$task_name);
 
-  let results = (outs Variadic<AnyMemRef>:$done_reads,
-      Variadic<AnyMemRef>:$done_writes,
-      Variadic<AnyType>:$value_outputs);
+  let results = (outs Variadic<AnyType>:$results);
 
   let regions = (region SizedRegion<1>:$body);
 
   let hasCustomAssemblyFormat = 1;
+  let hasVerifier = 1;
+
+  let builders = [
+      // Temporary compatibility builders until downstream passes migrate to
+      // ins/outs in follow-up PRs.
+      OpBuilder<(ins "TypeRange":$read_outputs, "TypeRange":$write_outputs,
+                     "TypeRange":$value_outputs, "ValueRange":$read_inputs,
+                     "ValueRange":$write_inputs, "ValueRange":$value_inputs,
+                     "StringAttr":$task_name,
+                     "ValueRange":$original_read_memrefs,
+                     "ValueRange":$original_write_memrefs), [{
+    llvm::SmallVector<mlir::Value> combined_ins(read_inputs.begin(),
+                                                read_inputs.end());
+    combined_ins.append(value_inputs.begin(), value_inputs.end());
+    build($_builder, $_state, value_outputs, combined_ins, write_inputs,
+          task_name);
+    }]>,
+      OpBuilder<(ins "TypeRange":$read_outputs, "TypeRange":$write_outputs,
+                     "TypeRange":$value_outputs, "ValueRange":$read_inputs,
+                     "ValueRange":$write_inputs, "ValueRange":$value_inputs,
+                     "StringRef":$task_name,
+                     "ValueRange":$original_read_memrefs,
+                     "ValueRange":$original_write_memrefs), [{
+    llvm::SmallVector<mlir::Value> combined_ins(read_inputs.begin(),
+                                                read_inputs.end());
+    combined_ins.append(value_inputs.begin(), value_inputs.end());
+    build($_builder, $_state, value_outputs, combined_ins, write_inputs,
+          task_name);
+    }]>];
+
+  let extraClassDeclaration = [{
+    /// Returns true if any input, result, or entry block argument has a tensor
+    /// type.
+    bool hasTensorSemantics();
+
+    /// Returns true if any input or output operand has a memref type.
+    bool hasMemRefOperands();
+
+    /// Returns true if this is a pre-bufferized tensor-level task.
+    bool isTensorLevel() {
+      return hasTensorSemantics() && !hasMemRefOperands();
+    }
+
+    /// Returns true if this task has no tensor operands, results, or block
+    /// arguments.
+    bool isBufferized() { return !hasTensorSemantics(); }
+
+    /// Returns the memref operands in ins(...).
+    llvm::SmallVector<mlir::Value> getReadMemRefs();
+
+    /// Returns the non-memref operands (tensors or scalars) in ins(...).
+    llvm::SmallVector<mlir::Value> getNonMemRefInputs();
+
+    /// Returns the entry block argument corresponding to inputs[idx].
+    mlir::BlockArgument getInputBlockArg(unsigned idx);
+
+    /// Returns the entry block argument corresponding to outputs[idx].
+    mlir::BlockArgument getOutputBlockArg(unsigned idx);
+
+    /// Returns the terminator taskflow.yield op of this task body, or null
+    /// if the body is empty or does not terminate with taskflow.yield.
+    TaskflowYieldOp getYieldOp();
+
+    /// Temporary compatibility accessors until downstream passes migrate to
+    /// ins/outs in follow-up PRs.
+    llvm::SmallVector<mlir::Value> getValueInputs() {
+      return getNonMemRefInputs();
+    }
+    mlir::OperandRange getWillReads() { return getInputs(); }
+    mlir::OperandRange getWillWrites() { return getOutputs(); }
+    mlir::OperandRange getOriginalReadMemrefs() { return getInputs(); }
+    mlir::OperandRange getOriginalWriteMemrefs() { return getOutputs(); }
+    mlir::ResultRange getDoneReads() { return getResults().slice(0, 0); }
+    mlir::ResultRange getDoneWrites() { return getResults().slice(0, 0); }
+    mlir::ResultRange getValueOutputs() { return getResults(); }
+  }];
 }
 
 // Defines the yield operation to terminate a Taskflow task.
 def TaskflowYieldOp
     : TaskflowOpBase<"yield", [Terminator, Pure, ReturnLike,
-                               AttrSizedOperandSegments,
                                ParentOneOf<["TaskflowTaskOp"]>]> {
   let summary = "Yield operation for Taskflow task";
   let description = [{
-    Yields dependence-state and value results from a task body. Read results
-    are sparse: a task only needs to yield a read state when a later writer must
-    depend on that read for WAR ordering. The number and types of operands must
-    match the result types of the parent taskflow.task operation.
-    
+    Terminates a taskflow.task body and yields its non-memref SSA results
+    (tensors or scalars before bufferization, scalars only after bufferization).
+
     Example:
-      taskflow.task "Task_0" will_reads(%arg0 : memref<4xi32>) value_inputs(%arg1 : i32) {
+      taskflow.task @Task_0 ins(%a : memref<4xi32>) outs(%b : memref<4xi32>)
+        : (memref<4xi32>, memref<4xi32>) -> () {
+      ^bb0(%in: memref<4xi32>, %out: memref<4xi32>):
         ...
-        taskflow.yield done_reads(%a0 : memref<4xi32>)
-      } : (memref<4xi32>, i32) -> memref<4xi32>
+        taskflow.yield
+      }
   }];
 
-  let arguments = (ins Variadic<AnyMemRef>:$done_reads,
-      Variadic<AnyMemRef>:$done_writes, Variadic<AnyType>:$value_results);
+  let arguments = (ins Variadic<AnyType>:$results);
 
-  let hasCustomAssemblyFormat = 1;
+  let assemblyFormat = "($results^ `:` type($results))? attr-dict";
+  let hasVerifier = 1;
 
   let builders = [
-      // Default builder for empty yield.
       OpBuilder<(ins), [{
-    build($_builder, $_state, ValueRange{}, ValueRange{}, ValueRange{});
+    build($_builder, $_state, ValueRange{});
+    }]>,
+      // Temporary compatibility builder until downstream passes migrate to
+      // ins/outs in follow-up PRs.
+      OpBuilder<(ins "ValueRange":$done_reads, "ValueRange":$done_writes,
+                     "ValueRange":$value_results), [{
+    build($_builder, $_state, value_results);
     }]>];
+
+  let extraClassDeclaration = [{
+    /// Temporary compatibility accessors until downstream passes migrate to
+    /// ins/outs in follow-up PRs.
+    mlir::OperandRange getDoneReads() { return getResults().slice(0, 0); }
+    mlir::OperandRange getDoneWrites() { return getResults().slice(0, 0); }
+    mlir::OperandRange getValueResults() { return getResults(); }
+  }];
 }
 
 // Defines the data dependency edge operation that carries data dependencies
@@ -127,9 +224,9 @@ def TaskflowChannelOp
     - Write-after-write (WAW) dependencies
 
     Example:
-      %0 = taskflow.task "producer_task" (...) { ... } : (...) -> memref<4xi32>
-      %1 = taskflow.channel %0 : memref<4xi32>
-      %2 = taskflow.task "consumer_task" (%1, ...) { ... } : (memref<4xi32>, ...) -> ...
+      %0 = taskflow.task @Producer ins(%a : tensor<4xi32>) : (tensor<4xi32>) -> (tensor<4xi32>) { ... }
+      %1 = taskflow.channel %0 : tensor<4xi32> -> tensor<4xi32>
+      %2 = taskflow.task @Consumer ins(%1 : tensor<4xi32>) : (tensor<4xi32>) -> (tensor<4xi32>) { ... }
   }];
 
   let arguments = (ins AnyType:$source);
@@ -210,13 +307,6 @@ def TaskflowHyperblockOp
   let results = (outs Variadic<AnyType>:$outputs);
 
   let regions = (region SizedRegion<1>:$body);
-
-  // let assemblyFormat = [{
-  //   (`indices` `(` $indices^ `:` type($indices) `)`)?
-  //   attr-dict-with-keyword
-  //   $body
-  //   `->` `(` type($outputs) `)`
-  // }];
 }
 
 def TaskflowHyperblockYieldOp
