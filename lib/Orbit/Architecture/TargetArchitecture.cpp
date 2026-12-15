@@ -59,6 +59,22 @@ llvm::StringRef formatTimeUnit(TimeUnit unit) {
   return "unknown";
 }
 
+llvm::StringRef formatCommunicationMode(CommunicationMode mode) {
+  switch (mode) {
+  case CommunicationMode::Unicast:
+    return "unicast";
+  case CommunicationMode::Broadcast:
+    return "broadcast";
+  case CommunicationMode::PacketMulticast:
+    return "packet_multicast";
+  case CommunicationMode::Cascade:
+    return "cascade";
+  case CommunicationMode::NeighborShared:
+    return "neighbor_shared";
+  }
+  return "unknown";
+}
+
 } // namespace
 
 //===----------------------------------------------------------------------===//
@@ -243,12 +259,40 @@ bool TargetArchitecture::verifyTransfer(const BufferPlacement &source,
   return true;
 }
 
+bool TargetArchitecture::verifyBroadcastTransfer(
+    const BufferPlacement &source, llvm::ArrayRef<BufferPlacement> targets,
+    const HardwareChannel &channel, std::string &error) const {
+  error.clear();
+  if (targets.empty()) {
+    error = "broadcast transfer requires at least one target buffer";
+    return false;
+  }
+  if (targets.size() > 1 &&
+      channel.getCommunicationMode() != CommunicationMode::Broadcast &&
+      channel.getCommunicationMode() != CommunicationMode::PacketMulticast) {
+    error = "channel does not support multi-target broadcast/multicast";
+    return false;
+  }
+  if (targets.size() > channel.getMaxFanout()) {
+    error = "broadcast target count exceeds channel maxFanout";
+    return false;
+  }
+  for (const BufferPlacement &target : targets) {
+    if (!verifyTransfer(source, target, channel, error))
+      return false;
+  }
+  return true;
+}
+
 // Prints a deterministic summary for debugging and FileCheck regression tests.
 void TargetArchitecture::print(llvm::raw_ostream &os) const {
   os << "architecture " << (name.empty() ? "<unnamed>" : name)
      << " memories=" << memories.size() << " channels=" << channels.size();
   if (clockFreqMHz) {
     os << " clock_mhz=" << llvm::format("%g", *clockFreqMHz);
+  }
+  if (arrayCols && arrayRows) {
+    os << " array=" << *arrayCols << "x" << *arrayRows;
   }
   os << "\n";
 
@@ -261,6 +305,12 @@ void TargetArchitecture::print(llvm::raw_ostream &os) const {
       os << "unknown";
     }
     os << " align=" << memory.getAlignmentBytes();
+    if (auto banks = memory.getNumBanks()) {
+      os << " banks=" << *banks;
+    }
+    if (auto ch = memory.getPhysicalChannels()) {
+      os << " channels=" << *ch;
+    }
     if (auto bw = memory.getBandwidth()) {
       os << " bandwidth=" << llvm::format("%g", *bw);
     }
@@ -298,6 +348,18 @@ void TargetArchitecture::print(llvm::raw_ostream &os) const {
     }
     if (channel.getTimeUnit() != TimeUnit::Cycles) {
       os << " unit=" << formatTimeUnit(channel.getTimeUnit());
+    }
+    if (channel.getCommunicationMode() != CommunicationMode::Unicast) {
+      os << " comm=" << formatCommunicationMode(channel.getCommunicationMode());
+    }
+    if (channel.getMaxFanout() > 1) {
+      os << " fanout=" << channel.getMaxFanout();
+    }
+    if (channel.getSupportsInFlightRelayout()) {
+      os << " in_flight_relayout=true";
+    }
+    if (channel.getRepeatCountMax() > 1) {
+      os << " repeat_max=" << channel.getRepeatCountMax();
     }
     if (auto freq = channel.getClockFreqMHz()) {
       os << " clock_mhz=" << llvm::format("%g", *freq);

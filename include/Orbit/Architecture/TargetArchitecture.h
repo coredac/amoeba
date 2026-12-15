@@ -48,6 +48,17 @@ private:
   // Names of compute tiles or cores (e.g., "tile_0", "npu.core") that can
   // directly read/write this memory without an extra transfer.
   llvm::SmallVector<std::string> accessibleComputeUnits;
+  // Optional fine-grained bank and port topology (e.g., 8 banks x 16B on
+  // AIE-ML L1, 16 banks on MemTile, or 4 physical channels on LPDDR4).
+  std::optional<uint32_t> numBanks;
+  std::optional<uint32_t> bankWidthBytes;
+  std::optional<uint32_t> readPorts;
+  std::optional<uint32_t> writePorts;
+  std::optional<uint32_t> physicalChannels;
+  std::optional<double> contentionPenaltyPerExtraPort;
+  // Optional per-compute-unit access latency override in target clock cycles
+  // (e.g., local tile = 0 cyc, N/S/E/W neighbor shared L1 = 1 cyc).
+  llvm::StringMap<double> computeUnitAccessCycles;
 
 public:
   HardwareMemory() = default;
@@ -69,6 +80,25 @@ public:
   std::optional<double> getBandwidth() const override { return bandwidth; }
   llvm::ArrayRef<std::string> getAccessibleComputeUnits() const {
     return accessibleComputeUnits;
+  }
+  std::optional<uint32_t> getNumBanks() const { return numBanks; }
+  std::optional<uint32_t> getBankWidthBytes() const { return bankWidthBytes; }
+  std::optional<uint32_t> getReadPorts() const { return readPorts; }
+  std::optional<uint32_t> getWritePorts() const { return writePorts; }
+  std::optional<uint32_t> getPhysicalChannels() const {
+    return physicalChannels;
+  }
+  std::optional<double> getContentionPenaltyPerExtraPort() const {
+    return contentionPenaltyPerExtraPort;
+  }
+  std::optional<double> getAccessCyclesFor(llvm::StringRef unitName) const {
+    auto it = computeUnitAccessCycles.find(unitName);
+    if (it != computeUnitAccessCycles.end())
+      return it->second;
+    return accessCycles;
+  }
+  const llvm::StringMap<double> &getComputeUnitAccessCycles() const {
+    return computeUnitAccessCycles;
   }
 
   HardwareMemory &setName(std::string value) {
@@ -104,6 +134,47 @@ public:
     accessibleComputeUnits = std::move(units);
     return *this;
   }
+  HardwareMemory &setNumBanks(std::optional<uint32_t> value) {
+    numBanks = value;
+    return *this;
+  }
+  HardwareMemory &setBankWidthBytes(std::optional<uint32_t> value) {
+    bankWidthBytes = value;
+    return *this;
+  }
+  HardwareMemory &setReadPorts(std::optional<uint32_t> value) {
+    readPorts = value;
+    return *this;
+  }
+  HardwareMemory &setWritePorts(std::optional<uint32_t> value) {
+    writePorts = value;
+    return *this;
+  }
+  HardwareMemory &setPhysicalChannels(std::optional<uint32_t> value) {
+    physicalChannels = value;
+    return *this;
+  }
+  HardwareMemory &
+  setContentionPenaltyPerExtraPort(std::optional<double> value) {
+    contentionPenaltyPerExtraPort = value;
+    return *this;
+  }
+  HardwareMemory &setComputeUnitAccessCycles(llvm::StringRef unitName,
+                                             double cycles) {
+    computeUnitAccessCycles[unitName] = cycles;
+    return *this;
+  }
+};
+
+// Specifies the on-chip / inter-memory communication primitive supported by a
+// HardwareChannel (e.g., AIE-ML stream broadcast, packet-switched multicast,
+// 512-bit accumulator cascade, or direct neighbor shared-memory access).
+enum class CommunicationMode : uint8_t {
+  Unicast,
+  Broadcast,
+  PacketMulticast,
+  Cascade,
+  NeighborShared,
 };
 
 // Specifies how a HardwareChannel's `source` and `target` endpoint names are
@@ -140,6 +211,14 @@ private:
   // Optional clock frequency in MHz for Cycles <-> wall-clock conversion.
   // Inherited from TargetArchitecture::clockFreqMHz on `addChannel()` if unset.
   std::optional<double> clockFreqMHz;
+  // On-chip communication primitive, multicast fanout, and DMA relayout/repeat
+  // capabilities imported from the target architecture description.
+  CommunicationMode commMode = CommunicationMode::Unicast;
+  uint32_t maxFanout = 1;
+  bool supportsInFlightRelayout = false;
+  uint32_t repeatCountMax = 1;
+  std::optional<uint32_t> maxDims;
+  std::optional<uint64_t> maxStrideBytes;
 
 public:
   HardwareChannel() = default;
@@ -163,6 +242,12 @@ public:
   std::optional<double> getClockFreqMHz() const override {
     return clockFreqMHz;
   }
+  CommunicationMode getCommunicationMode() const { return commMode; }
+  uint32_t getMaxFanout() const { return maxFanout; }
+  bool getSupportsInFlightRelayout() const { return supportsInFlightRelayout; }
+  uint32_t getRepeatCountMax() const { return repeatCountMax; }
+  std::optional<uint32_t> getMaxDims() const { return maxDims; }
+  std::optional<uint64_t> getMaxStrideBytes() const { return maxStrideBytes; }
 
   HardwareChannel &setName(std::string value) {
     name = std::move(value);
@@ -206,6 +291,30 @@ public:
   }
   HardwareChannel &setClockFreqMHz(std::optional<double> value) {
     clockFreqMHz = value;
+    return *this;
+  }
+  HardwareChannel &setCommunicationMode(CommunicationMode value) {
+    commMode = value;
+    return *this;
+  }
+  HardwareChannel &setMaxFanout(uint32_t value) {
+    maxFanout = value;
+    return *this;
+  }
+  HardwareChannel &setSupportsInFlightRelayout(bool value) {
+    supportsInFlightRelayout = value;
+    return *this;
+  }
+  HardwareChannel &setRepeatCountMax(uint32_t value) {
+    repeatCountMax = value;
+    return *this;
+  }
+  HardwareChannel &setMaxDims(std::optional<uint32_t> value) {
+    maxDims = value;
+    return *this;
+  }
+  HardwareChannel &setMaxStrideBytes(std::optional<uint64_t> value) {
+    maxStrideBytes = value;
     return *this;
   }
 
@@ -265,6 +374,9 @@ private:
   // Optional default clock frequency in MHz (e.g., 1000.0 for a 1 GHz CGRA or
   // AIE array), automatically inherited by channels added without their own.
   std::optional<double> clockFreqMHz;
+  // Optional 2D spatial array dimensions (e.g., 38 cols x 8 rows on VEK280).
+  std::optional<uint32_t> arrayCols;
+  std::optional<uint32_t> arrayRows;
   std::vector<HardwareMemory> memories;
   std::vector<HardwareChannel> channels;
   llvm::StringMap<uint32_t> memoryIndexByName;
@@ -278,6 +390,8 @@ public:
 
   llvm::StringRef getName() const { return name; }
   std::optional<double> getClockFreqMHz() const { return clockFreqMHz; }
+  std::optional<uint32_t> getArrayCols() const { return arrayCols; }
+  std::optional<uint32_t> getArrayRows() const { return arrayRows; }
   llvm::ArrayRef<HardwareMemory> getMemories() const { return memories; }
   llvm::ArrayRef<HardwareChannel> getChannels() const { return channels; }
 
@@ -287,6 +401,12 @@ public:
   }
   TargetArchitecture &setClockFreqMHz(std::optional<double> value) {
     clockFreqMHz = value;
+    return *this;
+  }
+  TargetArchitecture &setArrayShape(std::optional<uint32_t> cols,
+                                    std::optional<uint32_t> rows) {
+    arrayCols = cols;
+    arrayRows = rows;
     return *this;
   }
 
@@ -322,6 +442,13 @@ public:
   bool verifyTransfer(const BufferPlacement &source,
                       const BufferPlacement &target,
                       const HardwareChannel &channel, std::string &error) const;
+
+  // Verifies a 1-to-N broadcast/multicast transfer from `source` to `targets`
+  // over `channel`, checking CommunicationMode, maxFanout, and per-target legality.
+  bool verifyBroadcastTransfer(const BufferPlacement &source,
+                               llvm::ArrayRef<BufferPlacement> targets,
+                               const HardwareChannel &channel,
+                               std::string &error) const;
 
   // Prints a stable summary of memories and channels.
   void print(llvm::raw_ostream &os) const;
