@@ -15,7 +15,6 @@
 #include "TaskflowDialect/TaskflowDialect.h"
 #include "TaskflowDialect/TaskflowOps.h"
 #include "TaskflowDialect/TaskflowPasses.h"
-#include "TaskflowDialect/Transforms/FuseTensorTaskflow.h"
 
 #include "mlir/Dialect/Func/IR/FuncOps.h"
 #include "mlir/Dialect/Linalg/IR/Linalg.h"
@@ -601,24 +600,7 @@ tryBuildFusedCandidate(TaskflowTaskOp first_task, TaskflowTaskOp second_task,
                               std::move(replaced_results)};
 }
 
-struct FuseTensorTaskflowPass
-    : public mlir::taskflow::impl::FuseTensorTaskflowBase<
-          FuseTensorTaskflowPass> {
-  using FuseTensorTaskflowBase::FuseTensorTaskflowBase;
-  void runOnOperation() override {
-    TensorTaskFusionOptions fusion_options{
-        enableProducerConsumer, enableSiblingFusion, enableUtilizationFusion};
-    AnalyticalTaskFusionCostModel cost_model;
-    if (failed(fuseTensorTasksInFunc(getOperation(), cost_model,
-                                     fusion_options))) {
-      signalPassFailure();
-    }
-  }
-};
-
-} // namespace
-
-LogicalResult mlir::taskflow::fuseTensorTasksInFunc(
+LogicalResult fuseTensorTasksInFunc(
     func::FuncOp func_op, const TaskFusionCostModel &cost_model,
     const TensorTaskFusionOptions &fusion_options) {
   for (Block &block : func_op.getBlocks()) {
@@ -685,6 +667,23 @@ LogicalResult mlir::taskflow::fuseTensorTasksInFunc(
   }
   return success();
 }
+
+struct FuseTensorTaskflowPass
+    : public mlir::taskflow::impl::FuseTensorTaskflowBase<
+          FuseTensorTaskflowPass> {
+  using FuseTensorTaskflowBase::FuseTensorTaskflowBase;
+  void runOnOperation() override {
+    TensorTaskFusionOptions fusion_options{
+        enableProducerConsumer, enableSiblingFusion, enableUtilizationFusion};
+    AnalyticalTaskFusionCostModel cost_model;
+    if (failed(fuseTensorTasksInFunc(getOperation(), cost_model,
+                                     fusion_options))) {
+      signalPassFailure();
+    }
+  }
+};
+
+} // namespace
 
 std::unique_ptr<Pass> mlir::taskflow::createFuseTensorTaskflowPass() {
   return std::make_unique<FuseTensorTaskflowPass>();
