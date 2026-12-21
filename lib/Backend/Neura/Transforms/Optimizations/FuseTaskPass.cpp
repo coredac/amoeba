@@ -364,12 +364,16 @@ struct FuseTaskPass
   void runOnOperation() override {
     TensorTaskFusionOptions fusion_options{
         enableProducerConsumer, enableSiblingFusion, enableUtilizationFusion};
-    NeuraSpeculativeFusionCostModel cost_model;
+    std::shared_ptr<const TaskFusionCostModel> cost_model =
+        std::make_shared<NeuraSpeculativeFusionCostModel>();
+    OpPassManager fusion_pm(func::FuncOp::getOperationName());
+    fusion_pm.addPass(
+        taskflow::createFuseTensorTaskflowPass(cost_model, fusion_options));
     for (func::FuncOp func_op : getOperation().getOps<func::FuncOp>()) {
       if (func_op.isExternal()) {
         continue;
       }
-      if (failed(fuseTensorTasksInFunc(func_op, cost_model, fusion_options))) {
+      if (failed(runPipeline(fusion_pm, func_op))) {
         signalPassFailure();
         return;
       }
