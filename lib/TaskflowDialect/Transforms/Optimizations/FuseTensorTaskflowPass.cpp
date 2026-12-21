@@ -672,19 +672,42 @@ struct FuseTensorTaskflowPass
     : public mlir::taskflow::impl::FuseTensorTaskflowBase<
           FuseTensorTaskflowPass> {
   using FuseTensorTaskflowBase::FuseTensorTaskflowBase;
+  FuseTensorTaskflowPass(
+      std::shared_ptr<const TaskFusionCostModel> custom_cost_model,
+      const TensorTaskFusionOptions &custom_options)
+      : custom_cost_model_(std::move(custom_cost_model)),
+        custom_options_(custom_options) {}
+
   void runOnOperation() override {
-    TensorTaskFusionOptions fusion_options{
-        enableProducerConsumer, enableSiblingFusion, enableUtilizationFusion};
-    AnalyticalTaskFusionCostModel cost_model;
+    TensorTaskFusionOptions fusion_options =
+        custom_options_.value_or(TensorTaskFusionOptions{
+            enableProducerConsumer, enableSiblingFusion,
+            enableUtilizationFusion});
+    AnalyticalTaskFusionCostModel default_cost_model;
+    const TaskFusionCostModel &cost_model =
+        custom_cost_model_
+            ? *custom_cost_model_
+            : static_cast<const TaskFusionCostModel &>(default_cost_model);
     if (failed(fuseTensorTasksInFunc(getOperation(), cost_model,
                                      fusion_options))) {
       signalPassFailure();
     }
   }
+
+private:
+  std::shared_ptr<const TaskFusionCostModel> custom_cost_model_;
+  std::optional<TensorTaskFusionOptions> custom_options_;
 };
 
 } // namespace
 
 std::unique_ptr<Pass> mlir::taskflow::createFuseTensorTaskflowPass() {
   return std::make_unique<FuseTensorTaskflowPass>();
+}
+
+std::unique_ptr<Pass> mlir::taskflow::createFuseTensorTaskflowPass(
+    std::shared_ptr<const TaskFusionCostModel> cost_model,
+    const TensorTaskFusionOptions &fusion_options) {
+  return std::make_unique<FuseTensorTaskflowPass>(std::move(cost_model),
+                                                  fusion_options);
 }
