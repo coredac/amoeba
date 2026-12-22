@@ -5,6 +5,41 @@
 
 include "mlir/Pass/PassBase.td"
 
+def FuseTask : Pass<"fuse-task", "ModuleOp"> {
+  let summary =
+      "Fuse pre-bufferized tensor Taskflow tasks with Neura MII cost modeling";
+  let description = [{
+    Fuses pre-bufferized tensor-level taskflow.task operations across pure SSA
+    tensor edges using speculative Neura lowering and hardware ResMII/RecMII
+    profitability evaluation on an isolated scratch ModuleOp.
+
+    Supports producer-consumer fusion, shared-input sibling fusion, and optional
+    independent parallel co-execution fusion while rejecting merges whose fused
+    dataflow graph inflates CGRA initiation interval beyond profitable bounds.
+  }];
+  let options = [
+    Option<"enableProducerConsumer", "enable-producer-consumer", "bool",
+           "true", "Enable producer-consumer tensor task fusion.">,
+    Option<"enableSiblingFusion", "enable-sibling-fusion", "bool",
+           "true", "Enable shared-input sibling tensor task fusion.">,
+    Option<"enableUtilizationFusion", "enable-utilization-fusion", "bool",
+           "false", "Enable independent parallel task co-execution fusion.">
+  ];
+  let constructor = "::mlir::amoeba::neura::createFuseTaskPass()";
+  let dependentDialects = ["mlir::LLVM::LLVMDialect",
+                           "mlir::affine::AffineDialect",
+                           "mlir::arith::ArithDialect",
+                           "mlir::bufferization::BufferizationDialect",
+                           "mlir::cf::ControlFlowDialect",
+                           "mlir::func::FuncDialect",
+                           "mlir::linalg::LinalgDialect",
+                           "mlir::memref::MemRefDialect",
+                           "mlir::neura::NeuraDialect",
+                           "mlir::scf::SCFDialect",
+                           "mlir::taskflow::TaskflowDialect",
+                           "mlir::tensor::TensorDialect"];
+}
+
 def ConvertTaskflowToNeura : Pass<"convert-taskflow-to-neura", "ModuleOp"> {
   let summary = "Convert Taskflow operations to neura.kernel";
   let description = [{
@@ -68,21 +103,6 @@ def OrchestrateTasksOnAccelerators
       "analytical task candidate).">];
   let constructor =
       "::mlir::amoeba::neura::createOrchestrateTasksOnAcceleratorsPass()";
-}
-
-def FuseTask : Pass<"fuse-task", "func::FuncOp"> {
-  let summary = "Fuse Taskflow tasks using Neura profitability metrics";
-  let description = [{
-    Applies producer-consumer and sibling fusion strategies. Profitability is
-    evaluated with Neura lowering and MII metrics.
-  }];
-  let constructor = "::mlir::amoeba::neura::createFuseTaskPass()";
-  let dependentDialects = ["mlir::LLVM::LLVMDialect",
-                           "mlir::func::FuncDialect",
-                           "mlir::arith::ArithDialect",
-                           "mlir::memref::MemRefDialect",
-                           "mlir::neura::NeuraDialect",
-                           "mlir::taskflow::TaskflowDialect"];
 }
 
 def ResourceAwareTaskOptimization
