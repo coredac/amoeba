@@ -2,10 +2,12 @@
 // RUN: FileCheck %s --input-file=%t.tensor.mlir --check-prefix=TENSOR
 // RUN: mlir-amoeba-opt --pass-pipeline='builtin.module(func.func(tosa-infer-shapes,tosa-make-broadcastable,tosa-to-linalg-named,tosa-to-linalg,tosa-to-arith,tosa-to-tensor),convert-linalg-to-taskflow,taskflow-bufferization,func.func(convert-linalg-to-affine-loops))' %s -o %t.memref.mlir
 // RUN: FileCheck %s --input-file=%t.memref.mlir --check-prefix=MEMREF
+// RUN: mlir-amoeba-opt --tosa-to-taskflow-pipeline %s -o %t.fused.mlir
+// RUN: FileCheck %s --input-file=%t.fused.mlir --check-prefix=FUSED
 
 // End-to-end flow from neura#335:
 //   tosa -> linalg-on-tensors -> tensor-level taskflow
-//        -> bufferization -> memref-level taskflow -> affine loops
+//        -> pre-bufferize tensor fusion -> bufferization -> affine loops
 
 func.func @tosa_add_mul(%arg0: tensor<16xf32>, %arg1: tensor<16xf32>, %arg2: tensor<16xf32>) -> tensor<16xf32> {
   %0 = tosa.add %arg0, %arg1 : (tensor<16xf32>, tensor<16xf32>) -> tensor<16xf32>
@@ -67,3 +69,22 @@ func.func @tosa_add_mul(%arg0: tensor<16xf32>, %arg1: tensor<16xf32>, %arg2: ten
 // MEMREF-NEXT:     return %alloc_0 : memref<16xf32>
 // MEMREF-NEXT:   }
 // MEMREF-NEXT: }
+
+// FUSED:      module {
+// FUSED-NEXT:   func.func @tosa_add_mul(%arg0: memref<16xf32>, %arg1: memref<16xf32>, %arg2: memref<16xf32>) -> memref<16xf32> {
+// FUSED-NEXT:     %alloc = memref.alloc() {alignment = 64 : i64} : memref<16xf32>
+// FUSED-NEXT:     taskflow.task @Task_0_Task_1_fused ins(%arg0, %arg1, %arg2 : memref<16xf32>, memref<16xf32>, memref<16xf32>) outs(%alloc : memref<16xf32>) : (memref<16xf32>, memref<16xf32>, memref<16xf32>, memref<16xf32>) -> () {
+// FUSED-NEXT:     ^bb0(%arg3: memref<16xf32>, %arg4: memref<16xf32>, %arg5: memref<16xf32>, %arg6: memref<16xf32>):
+// FUSED-NEXT:       affine.for %arg7 = 0 to 16 {
+// FUSED-NEXT:         %0 = affine.load %arg3[%arg7] : memref<16xf32>
+// FUSED-NEXT:         %1 = affine.load %arg4[%arg7] : memref<16xf32>
+// FUSED-NEXT:         %2 = affine.load %arg5[%arg7] : memref<16xf32>
+// FUSED-NEXT:         %3 = arith.addf %0, %1 : f32
+// FUSED-NEXT:         %4 = arith.mulf %3, %2 : f32
+// FUSED-NEXT:         affine.store %4, %arg6[%arg7] : memref<16xf32>
+// FUSED-NEXT:       }
+// FUSED-NEXT:       taskflow.yield
+// FUSED-NEXT:     }
+// FUSED-NEXT:     return %alloc : memref<16xf32>
+// FUSED-NEXT:   }
+// FUSED-NEXT: }

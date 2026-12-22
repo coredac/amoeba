@@ -9,11 +9,7 @@
 // RUN: -o %t.kernel.mlir
 // RUN: FileCheck %s --input-file=%t.kernel.mlir --check-prefixes=KERNEL
 
-// RUN: mlir-amoeba-opt %t.affine.mlir \
-// RUN: --affine-loop-tree-serialization \
-// RUN: --affine-loop-perfection \
-// RUN: --convert-affine-to-taskflow \
-// RUN: --memory-access-streaming-fusion \
+// RUN: mlir-amoeba-opt %s --tosa-to-taskflow-pipeline \
 // RUN: -o %t.stream.mlir
 // RUN: FileCheck %s --input-file=%t.stream.mlir --check-prefixes=STREAM
 
