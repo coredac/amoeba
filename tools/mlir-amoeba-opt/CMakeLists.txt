@@ -7,6 +7,7 @@ set(LIBS
         MLIRAmoebaBackends
         MLIRTaskflowBufferizableOpInterfaceImpl
         MLIRTaskflowTransforms
+        MLIROrbit
         MLIRAmoebaConversion
         MLIRTaskflow
         MLIRTosaDialect
