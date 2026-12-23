@@ -27,9 +27,15 @@ void registerLinalgToTaskflowPassPipeline();
 //=========================================================//
 // Optimization Passes
 //=========================================================//
+class TaskFusionCostModel;
+struct TensorTaskFusionOptions;
+
 std::unique_ptr<mlir::Pass> createAffineLoopTreeSerializationPass();
 std::unique_ptr<mlir::Pass> createAffineLoopPerfectionPass();
 std::unique_ptr<mlir::Pass> createFuseTensorTaskflowPass();
+std::unique_ptr<mlir::Pass> createFuseTensorTaskflowPass(
+    std::shared_ptr<const TaskFusionCostModel> cost_model,
+    const TensorTaskFusionOptions &fusion_options);
 
 #define GEN_PASS_REGISTRATION
 #include "TaskflowDialect/TaskflowPasses.h.inc"
