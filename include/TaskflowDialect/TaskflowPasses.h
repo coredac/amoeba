@@ -17,6 +17,8 @@ namespace taskflow {
 void registerTosaToAffineConversionPassPipeline();
 void registerLinalgToAffineConversionPassPipeline();
 void registerTaskflowBufferizationPassPipeline();
+void registerTosaToTaskflowPassPipeline();
+void registerLinalgToTaskflowPassPipeline();
 
 // Passes defined in TaskflowPasses.td
 #define GEN_PASS_DECL
@@ -27,7 +29,7 @@ void registerTaskflowBufferizationPassPipeline();
 //=========================================================//
 std::unique_ptr<mlir::Pass> createAffineLoopTreeSerializationPass();
 std::unique_ptr<mlir::Pass> createAffineLoopPerfectionPass();
-std::unique_ptr<mlir::Pass> createMemoryAccessStreamingFusionPass();
+std::unique_ptr<mlir::Pass> createFuseTensorTaskflowPass();
 
 #define GEN_PASS_REGISTRATION
 #include "TaskflowDialect/TaskflowPasses.h.inc"

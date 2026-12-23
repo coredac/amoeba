@@ -35,20 +35,38 @@ def AffineLoopPerfection : Pass<"affine-loop-perfection", "func::FuncOp"> {
                            "mlir::func::FuncDialect"];
 }
 
-def MemoryAccessStreamingFusion
-    : Pass<"memory-access-streaming-fusion", "func::FuncOp"> {
+def FuseTensorTaskflow : Pass<"fuse-tensor-taskflow", "func::FuncOp"> {
   let summary =
-      "Fuses tasks connected by memory dependencies for streaming execution";
+      "Fuses pre-bufferized tensor taskflow.task operations across SSA edges";
   let description = [{
-    Identifies and fuses taskflow.task operations that have memory access
-    dependencies (one task writes a memref, another task reads it).
-    Eliminates intermediate memref allocations and converts memory access
-    dependencies into direct SSA value dependencies.
-    
-    Uses greedy fusion strategy to iteratively fuse the most beneficial
-    task pairs until no more fusion opportunities exist.
+    Fuses pre-bufferized tensor-level taskflow.task operations before One-Shot
+    Bufferization runs, eliminating intermediate tensor allocations and
+    deduplicating shared input reads on pure SSA value edges.
+
+    Supports producer-consumer elementwise linalg fusion, shared-input sibling
+    parallel loop fusion, and optional independent parallel co-execution fusion.
+
+    Example:
+      %0 = taskflow.task @Task_0 ins(%a, %b : tensor<16xf32>, tensor<16xf32>)
+          : (tensor<16xf32>, tensor<16xf32>) -> (tensor<16xf32>) { ... }
+      %1 = taskflow.task @Task_1 ins(%0, %c : tensor<16xf32>, tensor<16xf32>)
+          : (tensor<16xf32>, tensor<16xf32>) -> (tensor<16xf32>) { ... }
+    Fuses into @Task_0_Task_1_fused producing %1 without allocating a buffer
+    for %0.
   }];
-  let constructor = "taskflow::createMemoryAccessStreamingFusionPass()";
+  let options = [
+    Option<"enableProducerConsumer", "enable-producer-consumer", "bool",
+           "true", "Enable producer-consumer tensor task fusion.">,
+    Option<"enableSiblingFusion", "enable-sibling-fusion", "bool",
+           "true", "Enable shared-input sibling tensor task fusion.">,
+    Option<"enableUtilizationFusion", "enable-utilization-fusion", "bool",
+           "false", "Enable independent parallel task co-execution fusion.">
+  ];
+  let constructor = "taskflow::createFuseTensorTaskflowPass()";
+  let dependentDialects = ["mlir::taskflow::TaskflowDialect",
+                           "mlir::linalg::LinalgDialect",
+                           "mlir::tensor::TensorDialect",
+                           "mlir::func::FuncDialect"];
 }
 
 #endif // TASKFLOW_PASSES_TD
