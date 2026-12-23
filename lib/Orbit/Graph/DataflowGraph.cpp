@@ -47,8 +47,8 @@ namespace {
 // Why this is needed: `taskIndexOf` only records `taskflow.task` ops (such as
 // @A and @B), not `taskflow.channel`. Given:
 //   %a  = taskflow.task @A ...
-//   %ch = taskflow.channel %a
-//   %b  = taskflow.task @B value_inputs(%ch)
+//   %ch = taskflow.channel %a : ...
+//   %b  = taskflow.task @B ins(%ch : ...) ...
 // looking up `%ch`'s defining op would find `taskflow.channel` instead of @A.
 // Skipping past `%ch` returns `%a`, whose defining op is @A, so edge A -> B
 // can be connected. Returns null only if malformed IR forms a cycle.
@@ -66,66 +66,19 @@ Value skipChannelAndCast(Value value) {
   return {};
 }
 
-// Traces a memref result back to the original storage-owning buffer
-// (`memref.alloc`, `memref.alloca`, or function argument).
+// Traces a memref value back to its underlying storage-owning buffer
+// (`memref.alloc`, `memref.alloca`, or function argument) by peeling
+// `taskflow.channel` and `memref.cast` wrappers.
 //
-// In Taskflow IR, each read/write task returns a new SSA memref value even
-// though all of them access the same physical buffer:
-//   %buf = memref.alloc() : memref<4xi32>
-//   %r   = taskflow.task @read  will_reads(%buf) ... { ^bb0(%in): yield %in }
-//   %w   = taskflow.task @write will_writes(%r) ... { ^bb0(%out): yield %out }
-// Walking backwards: %w (result 0 of @write) -> yield operand %out (arg 0) ->
-// matching input memref (%buf via original_write_memrefs or %r via will_writes)
-// -> stops at `memref.alloc` (%buf).
+// Under the ins/outs Taskflow semantics, post-bufferized tasks never return
+// memref SSA values; every memref operand directly references its physical
+// buffer (or a cast/channel view of it).
 Value resolveBuffer(Value value) {
-  llvm::DenseSet<Value> seen;
-  while (value && seen.insert(value).second) {
-    value = skipChannelAndCast(value);
-    if (!value || !isa<BaseMemRefType>(value.getType())) {
-      return {};
-    }
-
-    // Stop at function arguments or non-task ops (such as memref.alloc).
-    auto result = dyn_cast<OpResult>(value);
-    if (!result) {
-      return value;
-    }
-    auto task = dyn_cast<TaskflowTaskOp>(result.getOwner());
-    if (!task) {
-      return value;
-    }
-
-    // Map this task result (`done_reads` / `done_writes`) through `yield` to
-    // the body block argument that produced it.
-    auto yield =
-        dyn_cast<TaskflowYieldOp>(task.getBody().front().getTerminator());
-    unsigned resNum = result.getResultNumber();
-    if (!yield || resNum >= yield.getNumOperands()) {
-      return {};
-    }
-    auto arg = dyn_cast<BlockArgument>(yield.getOperand(resNum));
-    if (!arg || arg.getOwner() != &task.getBody().front()) {
-      return {};
-    }
-
-    // Jump from that body argument to the matching input memref (preferring
-    // `original_*_memrefs`, falling back to `will_reads`/`will_writes`).
-    unsigned argNum = arg.getArgNumber();
-    unsigned numReads = task.getWillReads().size();
-    if (argNum < numReads) {
-      value = argNum < task.getOriginalReadMemrefs().size()
-                  ? task.getOriginalReadMemrefs()[argNum]
-                  : task.getWillReads()[argNum];
-    } else if (argNum - numReads < task.getWillWrites().size()) {
-      unsigned writeIdx = argNum - numReads;
-      value = writeIdx < task.getOriginalWriteMemrefs().size()
-                  ? task.getOriginalWriteMemrefs()[writeIdx]
-                  : task.getWillWrites()[writeIdx];
-    } else {
-      return {};
-    }
+  value = skipChannelAndCast(value);
+  if (!value || !isa<BaseMemRefType>(value.getType())) {
+    return {};
   }
-  return {};
+  return value;
 }
 
 } // namespace
@@ -163,13 +116,16 @@ bool DataflowGraph::build(func::FuncOp sourceFunction, std::string &error) {
     tasks.emplace_back(task);
   }
 
-  // Step 3: Build the deduplicated `data` node table.
-  // Each unique MLIR value gets one `TaskData` entry and index (`dataIdx`).
-  // For example, if @A produces `%a` and both @B and @C consume `%a`, both
-  // edges reference the same `dataIdx` so data transforms (copy, placement,
-  // layout, sharding) apply consistently to that single data object.
+  // Step 3: Build the `data` node table.
+  // - For pre-bufferized (tensor/scalar SSA) values, each unique SSA value gets
+  //   one deduplicated `TaskData` entry so fanout edges share the same data
+  //   object.
+  // - For post-bufferized memref buffers, each `outs(...)` write produces a new
+  //   buffer version (`TaskData` with `producer = writerTaskIdx` and
+  //   `baseMemref = rootBuffer`), while external read-only buffers get a single
+  //   external `TaskData` entry.
   llvm::DenseMap<Value, unsigned> dataIndexOf;
-  auto getOrAddData = [&](Value rawValue) -> unsigned {
+  auto getOrAddSsaData = [&](Value rawValue) -> unsigned {
     Value value = skipChannelAndCast(rawValue);
     if (auto it = dataIndexOf.find(value); it != dataIndexOf.end()) {
       return it->second;
@@ -192,34 +148,82 @@ bool DataflowGraph::build(func::FuncOp sourceFunction, std::string &error) {
     return index;
   };
 
-  // Register every task output first so unused results still appear in `data`.
+  // Register every task SSA result first (tensor and scalar outputs) so unused
+  // results still appear in `data` in task order.
   for (const TaskflowTaskNode &node : tasks) {
     for (Value result : node.getOperation()->getResults()) {
-      getOrAddData(result);
+      getOrAddSsaData(result);
     }
   }
 
-  // Step 4: Create one communication edge for each input of each task.
+  // Step 4: Walk tasks in program order to connect SSA edges and post-bufferized
+  // memref RAW/WAR/WAW buffer dependencies.
+  llvm::DenseMap<Value, unsigned> latestBufferData;
+  llvm::DenseMap<Value, llvm::SmallVector<std::pair<unsigned, unsigned>>>
+      readersSinceLastWrite;
+
   for (unsigned consumerIdx = 0; consumerIdx < tasks.size(); ++consumerIdx) {
     TaskflowTaskOp task = tasks[consumerIdx].getTaskOp();
     unsigned operandIdx = 0;
 
-    auto addInputEdge = [&](Value input, bool requiresData) {
-      unsigned dataIdx = getOrAddData(input);
-      communications.emplace_back(data[dataIdx].producer, consumerIdx, dataIdx,
-                                  operandIdx++, requiresData);
-    };
+    // 4a. Process `ins(...)` (tensor inputs, scalar inputs, and read memrefs).
+    for (Value input : task.getInputs()) {
+      Value resolved = skipChannelAndCast(input);
+      if (isa<BaseMemRefType>(resolved.getType())) {
+        Value rootBuf = resolveBuffer(resolved);
+        unsigned dataIdx = 0;
+        if (auto it = latestBufferData.find(rootBuf);
+            it != latestBufferData.end()) {
+          dataIdx = it->second;
+        } else {
+          dataIdx = getOrAddSsaData(resolved);
+        }
+        communications.emplace_back(data[dataIdx].producer, consumerIdx,
+                                    dataIdx, operandIdx++,
+                                    /*requiresData=*/true);
+        readersSinceLastWrite[rootBuf].push_back({consumerIdx, dataIdx});
+      } else {
+        unsigned dataIdx = getOrAddSsaData(resolved);
+        communications.emplace_back(data[dataIdx].producer, consumerIdx,
+                                    dataIdx, operandIdx++,
+                                    /*requiresData=*/true);
+      }
+    }
 
-    for (Value readMemref : task.getWillReads()) {
-      addInputEdge(readMemref, /*requiresData=*/true);
-    }
-    for (Value writeMemref : task.getWillWrites()) {
-      addInputEdge(writeMemref, /*requiresData=*/true);
-    }
-    for (Value valInput : task.getValueInputs()) {
-      // A memref passed via `value_inputs` is only a sync token, not data.
-      bool requiresData = !isa<BaseMemRefType>(valInput.getType());
-      addInputEdge(valInput, requiresData);
+    // 4b. Process `outs(...)` (post-bufferized written memrefs).
+    for (Value outputMemref : task.getOutputs()) {
+      Value rootBuf = resolveBuffer(outputMemref);
+      auto &readers = readersSinceLastWrite[rootBuf];
+      if (!readers.empty()) {
+        // WAR ordering-only dependencies from readers since the last write.
+        llvm::DenseSet<unsigned> seenReaders;
+        for (auto [readerTask, readDataIdx] : readers) {
+          if (readerTask != consumerIdx &&
+              seenReaders.insert(readerTask).second) {
+            communications.emplace_back(readerTask, consumerIdx, readDataIdx,
+                                        operandIdx, /*requiresData=*/false);
+          }
+        }
+        readers.clear();
+      } else if (auto it = latestBufferData.find(rootBuf);
+                 it != latestBufferData.end()) {
+        // WAW ordering-only dependency from the previous writer.
+        unsigned prevDataIdx = it->second;
+        if (data[prevDataIdx].producer != consumerIdx) {
+          communications.emplace_back(data[prevDataIdx].producer, consumerIdx,
+                                      prevDataIdx, operandIdx,
+                                      /*requiresData=*/false);
+        }
+      }
+
+      TaskData outEntry;
+      outEntry.dataValue = skipChannelAndCast(outputMemref);
+      outEntry.baseMemref = rootBuf;
+      outEntry.producer = consumerIdx;
+      unsigned outDataIdx = data.size();
+      data.push_back(outEntry);
+      latestBufferData[rootBuf] = outDataIdx;
+      ++operandIdx;
     }
   }
 
