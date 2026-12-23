@@ -1,8 +1,4 @@
-// RUN: mlir-amoeba-opt %s --convert-affine-to-taskflow \
-// RUN: -o %t.taskflow.mlir
-// RUN: FileCheck %s --input-file=%t.taskflow.mlir --check-prefixes=TASKFLOW
-
-// RUN: mlir-amoeba-opt %s --convert-affine-to-taskflow \
+// RUN: mlir-amoeba-opt %s \
 // RUN: --construct-hyperblock-from-task \
 // RUN: -o %t.hyperblock.mlir
 // RUN: FileCheck %s --input-file=%t.hyperblock.mlir --check-prefixes=HYPERBLOCK
@@ -11,7 +7,7 @@
 // RUN: -o %t.kernel.mlir
 // RUN: FileCheck %s --input-file=%t.kernel.mlir --check-prefixes=KERNEL
 
-// RUN: mlir-amoeba-opt %s --convert-affine-to-taskflow \
+// RUN: mlir-amoeba-opt %s \
 // RUN: --construct-hyperblock-from-task \
 // RUN: --classify-task-and-counter \
 // RUN: --convert-taskflow-to-neura \
@@ -26,7 +22,7 @@
 // RUN: -o %t.neura.mlir
 // RUN: FileCheck %s --input-file=%t.neura.mlir --check-prefixes=NEURA
 
-// RUN: mlir-amoeba-opt %s --convert-affine-to-taskflow \
+// RUN: mlir-amoeba-opt %s \
 // RUN: --construct-hyperblock-from-task \
 // RUN: --classify-task-and-counter \
 // RUN: --convert-taskflow-to-neura \
@@ -48,7 +44,7 @@
 // RUN: -o %t.dataflow.mlir
 // RUN: FileCheck %s --input-file=%t.dataflow.mlir --check-prefixes=DATAFLOW
 
-// RUN: mlir-amoeba-opt %s --convert-affine-to-taskflow \
+// RUN: mlir-amoeba-opt %s \
 // RUN: --construct-hyperblock-from-task \
 // RUN: --classify-task-and-counter \
 // RUN: --convert-taskflow-to-neura \
@@ -73,49 +69,30 @@
 // RUN: -o %t.mapped.mlir
 // RUN: FileCheck %s --input-file=%t.mapped.mlir --check-prefixes=MAPPED
 
-module attributes {} {
+module {
   func.func @_Z6kernelPiS_(%arg0: memref<?xi32>, %arg1: memref<?xi32>) attributes {llvm.linkage = #llvm.linkage<external>} {
     %c0_i32 = arith.constant 0 : i32
-    affine.for %arg2 = 0 to 32 {
-      %0 = affine.load %arg0[%arg2] : memref<?xi32>
-      %1 = arith.cmpi sgt, %0, %c0_i32 : i32
-      scf.if %1 {
-        %2 = affine.load %arg0[%arg2] : memref<?xi32>
-        %3 = affine.load %arg1[%arg2] : memref<?xi32>
-        %4 = arith.addi %3, %2 : i32
-        affine.store %4, %arg1[%arg2] : memref<?xi32>
-      } else {
-        %2 = affine.load %arg1[%arg2] : memref<?xi32>
-        affine.store %2, %arg1[%arg2] : memref<?xi32>
+    taskflow.task @Task_0 ins(%arg0, %arg1, %c0_i32 : memref<?xi32>, memref<?xi32>, i32) outs(%arg1 : memref<?xi32>) : (memref<?xi32>, memref<?xi32>, i32, memref<?xi32>) -> () {
+    ^bb0(%arg2: memref<?xi32>, %arg3: memref<?xi32>, %arg4: i32, %arg5: memref<?xi32>):
+      affine.for %arg6 = 0 to 32 {
+        %0 = affine.load %arg2[%arg6] : memref<?xi32>
+        %1 = arith.cmpi sgt, %0, %arg4 : i32
+        scf.if %1 {
+          %2 = affine.load %arg2[%arg6] : memref<?xi32>
+          %3 = affine.load %arg5[%arg6] : memref<?xi32>
+          %4 = arith.addi %3, %2 : i32
+          affine.store %4, %arg5[%arg6] : memref<?xi32>
+        } else {
+          %2 = affine.load %arg5[%arg6] : memref<?xi32>
+          affine.store %2, %arg5[%arg6] : memref<?xi32>
+        }
       }
+      taskflow.yield
     }
     return
   }
 }
 
-// TASKFLOW: module {
-// TASKFLOW-NEXT:   func.func @_Z6kernelPiS_(%arg0: memref<?xi32>, %arg1: memref<?xi32>) attributes {llvm.linkage = #llvm.linkage<external>} {
-// TASKFLOW-NEXT:     %c0_i32 = arith.constant 0 : i32
-// TASKFLOW-NEXT:     taskflow.task @Task_0 ins(%arg0, %arg1, %c0_i32 : memref<?xi32>, memref<?xi32>, i32) outs(%arg1 : memref<?xi32>) : (memref<?xi32>, memref<?xi32>, i32, memref<?xi32>) -> () {
-// TASKFLOW-NEXT:     ^bb0(%arg2: memref<?xi32>, %arg3: memref<?xi32>, %arg4: i32, %arg5: memref<?xi32>):
-// TASKFLOW-NEXT:       affine.for %arg6 = 0 to 32 {
-// TASKFLOW-NEXT:         %0 = affine.load %arg2[%arg6] : memref<?xi32>
-// TASKFLOW-NEXT:         %1 = arith.cmpi sgt, %0, %arg4 : i32
-// TASKFLOW-NEXT:         scf.if %1 {
-// TASKFLOW-NEXT:           %2 = affine.load %arg2[%arg6] : memref<?xi32>
-// TASKFLOW-NEXT:           %3 = affine.load %arg5[%arg6] : memref<?xi32>
-// TASKFLOW-NEXT:           %4 = arith.addi %3, %2 : i32
-// TASKFLOW-NEXT:           affine.store %4, %arg5[%arg6] : memref<?xi32>
-// TASKFLOW-NEXT:         } else {
-// TASKFLOW-NEXT:           %2 = affine.load %arg5[%arg6] : memref<?xi32>
-// TASKFLOW-NEXT:           affine.store %2, %arg5[%arg6] : memref<?xi32>
-// TASKFLOW-NEXT:         }
-// TASKFLOW-NEXT:       }
-// TASKFLOW-NEXT:       taskflow.yield
-// TASKFLOW-NEXT:     }
-// TASKFLOW-NEXT:     return
-// TASKFLOW-NEXT:   }
-// TASKFLOW-NEXT: }
 
 // HYPERBLOCK: module {
 // HYPERBLOCK-NEXT:   func.func @_Z6kernelPiS_(%arg0: memref<?xi32>, %arg1: memref<?xi32>) attributes {llvm.linkage = #llvm.linkage<external>} {

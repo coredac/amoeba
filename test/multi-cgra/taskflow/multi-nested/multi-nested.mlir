@@ -12,12 +12,10 @@
 // RUN: FileCheck %s --input-file=%t.perfect.mlir --check-prefixes=PERFECT
 
 // RUN: mlir-amoeba-opt %s --affine-loop-tree-serialization \
-// RUN: --convert-affine-to-taskflow \
 // RUN: -o %t.taskflow.mlir
 // RUN: FileCheck %s --input-file=%t.taskflow.mlir --check-prefixes=TASKFLOW
 
 // RUN: mlir-amoeba-opt %s --affine-loop-tree-serialization \
-// RUN: --convert-affine-to-taskflow \
 // RUN: -o %t.stream.mlir
 // RUN: FileCheck %s --input-file=%t.stream.mlir --check-prefixes=STREAM
 
@@ -48,7 +46,6 @@
 // RUN: FileCheck %s --input-file=%t.resopt.mlir --check-prefixes=RESOPT
 
 // RUN: mlir-amoeba-opt %s --affine-loop-tree-serialization \
-// RUN: --convert-affine-to-taskflow \
 // RUN: --construct-hyperblock-from-task \
 // RUN: --convert-taskflow-to-neura \
 // RUN: --architecture-spec=%S/../../../archspec/architecture.yaml \
@@ -56,14 +53,12 @@
 // RUN: FileCheck %s --input-file=%t.kernel.mlir --check-prefixes=KERNEL
 
 // RUN: mlir-amoeba-opt %s --affine-loop-tree-serialization \
-// RUN: --convert-affine-to-taskflow \
 // RUN: --construct-hyperblock-from-task \
 // RUN: -o %t.hyperblock.mlir
 // RUN: FileCheck %s --input-file=%t.hyperblock.mlir --check-prefixes=HYPERBLOCK
 
 
 // RUN: mlir-amoeba-opt %s --affine-loop-tree-serialization \
-// RUN: --convert-affine-to-taskflow \
 // RUN: --construct-hyperblock-from-task \
 // RUN: '--orchestrate-tasks-on-accelerators=scheduling-mode=spatial-temporal' \
 // RUN: --architecture-spec=%S/../../../archspec/architecture_4x4.yaml \
@@ -73,7 +68,6 @@
 // SMALL-GRID-1x1: Tests spatial-temporal mapping on a 1x1 CGRA grid.
 // SMALL-GRID-1x1: 5 tasks must time-multiplex on the single CGRA.
 // RUN: mlir-amoeba-opt %s --affine-loop-tree-serialization \
-// RUN: --convert-affine-to-taskflow \
 // RUN: --construct-hyperblock-from-task \
 // RUN: '--orchestrate-tasks-on-accelerators=scheduling-mode=spatial-temporal' \
 // RUN: --architecture-spec=%S/../../../archspec/architecture_with_counter.yaml \
@@ -83,7 +77,6 @@
 // SMALL-GRID-1x2: Tests spatial-temporal mapping on a 1x2 CGRA grid.
 // SMALL-GRID-1x2: 2 CGRAs for 5 tasks — multiple temporal reuse slots.
 // RUN: mlir-amoeba-opt %s --affine-loop-tree-serialization \
-// RUN: --convert-affine-to-taskflow \
 // RUN: --construct-hyperblock-from-task \
 // RUN: '--orchestrate-tasks-on-accelerators=scheduling-mode=spatial-temporal' \
 // RUN: --architecture-spec=%S/../../../archspec/architecture_1x2.yaml \
@@ -91,46 +84,49 @@
 // RUN: FileCheck %s --input-file=%t.map_1x2_spatial_temporal.mlir --check-prefixes=MAP-SPATIAL-TEMPORAL-1x2
 
 // RUN: mlir-amoeba-opt %s --affine-loop-tree-serialization \
-// RUN: --convert-affine-to-taskflow \
 // RUN: --construct-hyperblock-from-task \
 // RUN: '--orchestrate-tasks-on-accelerators=scheduling-mode=spatial' \
 // RUN: --architecture-spec=%S/../../../archspec/architecture_4x4.yaml \
 // RUN: -o %t.map_4x4_spatial.mlir
 // RUN: FileCheck %s --input-file=%t.map_4x4_spatial.mlir --check-prefixes=MAP-SPATIAL
 
-module attributes {} {
+module {
   func.func @_Z21pureNestedLoopExamplePA8_A6_iPA8_A5_iS4_PA7_iPA9_iPiS9_S9_S9_S9_(%arg0: memref<?x8x6xi32>, %arg1: memref<?x8x5xi32>, %arg2: memref<?x8x5xi32>, %arg3: memref<?x7xi32>, %arg4: memref<?x9xi32>, %arg5: memref<?xi32>, %arg6: memref<?xi32>, %arg7: memref<?xi32>, %arg8: memref<?xi32>, %arg9: memref<?xi32>) -> i32 attributes {llvm.linkage = #llvm.linkage<external>} {
-    affine.for %arg10 = 0 to 4 {
-      affine.for %arg11 = 0 to 8 {
-        affine.for %arg12 = 0 to 6 {
-          %1 = affine.load %arg0[%arg10, %arg11, %arg12] : memref<?x8x6xi32>
-          affine.store %1, %arg5[%arg12] : memref<?xi32>
+    taskflow.task @Task_0 ins(%arg0, %arg1, %arg2, %arg5, %arg6, %arg9, %arg3, %arg4, %arg7 : memref<?x8x6xi32>, memref<?x8x5xi32>, memref<?x8x5xi32>, memref<?xi32>, memref<?xi32>, memref<?xi32>, memref<?x7xi32>, memref<?x9xi32>, memref<?xi32>) outs(%arg5, %arg6, %arg9, %arg7, %arg8 : memref<?xi32>, memref<?xi32>, memref<?xi32>, memref<?xi32>, memref<?xi32>) : (memref<?x8x6xi32>, memref<?x8x5xi32>, memref<?x8x5xi32>, memref<?xi32>, memref<?xi32>, memref<?xi32>, memref<?x7xi32>, memref<?x9xi32>, memref<?xi32>, memref<?xi32>, memref<?xi32>, memref<?xi32>, memref<?xi32>, memref<?xi32>) -> () {
+    ^bb0(%arg10: memref<?x8x6xi32>, %arg11: memref<?x8x5xi32>, %arg12: memref<?x8x5xi32>, %arg13: memref<?xi32>, %arg14: memref<?xi32>, %arg15: memref<?xi32>, %arg16: memref<?x7xi32>, %arg17: memref<?x9xi32>, %arg18: memref<?xi32>, %arg19: memref<?xi32>, %arg20: memref<?xi32>, %arg21: memref<?xi32>, %arg22: memref<?xi32>, %arg23: memref<?xi32>):
+      affine.for %arg24 = 0 to 4 {
+        affine.for %arg25 = 0 to 8 {
+          affine.for %arg26 = 0 to 6 {
+            %1 = affine.load %arg10[%arg24, %arg25, %arg26] : memref<?x8x6xi32>
+            affine.store %1, %arg19[%arg26] : memref<?xi32>
+          }
+          affine.for %arg26 = 0 to 5 {
+            %1 = affine.load %arg11[%arg24, %arg25, %arg26] : memref<?x8x5xi32>
+            %2 = affine.load %arg12[%arg24, %arg25, %arg26] : memref<?x8x5xi32>
+            %3 = arith.addi %1, %2 : i32
+            affine.store %3, %arg20[%arg26] : memref<?xi32>
+          }
+          affine.for %arg26 = 0 to 6 {
+            %1 = affine.load %arg19[%arg26] : memref<?xi32>
+            %2 = affine.load %arg20[%arg26] : memref<?xi32>
+            %3 = arith.addi %1, %2 : i32
+            %4 = affine.load %arg21[0] : memref<?xi32>
+            %5 = arith.addi %4, %3 : i32
+            affine.store %5, %arg21[0] : memref<?xi32>
+          }
         }
-        affine.for %arg12 = 0 to 5 {
-          %1 = affine.load %arg1[%arg10, %arg11, %arg12] : memref<?x8x5xi32>
-          %2 = affine.load %arg2[%arg10, %arg11, %arg12] : memref<?x8x5xi32>
+        affine.for %arg25 = 0 to 7 {
+          %1 = affine.load %arg16[%arg24, %arg25] : memref<?x7xi32>
+          affine.store %1, %arg22[%arg25] : memref<?xi32>
+        }
+        affine.for %arg25 = 0 to 9 {
+          %1 = affine.load %arg17[%arg24, %arg25] : memref<?x9xi32>
+          %2 = affine.load %arg22[%arg25] : memref<?xi32>
           %3 = arith.addi %1, %2 : i32
-          affine.store %3, %arg6[%arg12] : memref<?xi32>
-        }
-        affine.for %arg12 = 0 to 6 {
-          %1 = affine.load %arg5[%arg12] : memref<?xi32>
-          %2 = affine.load %arg6[%arg12] : memref<?xi32>
-          %3 = arith.addi %1, %2 : i32
-          %4 = affine.load %arg9[0] : memref<?xi32>
-          %5 = arith.addi %4, %3 : i32
-          affine.store %5, %arg9[0] : memref<?xi32>
+          affine.store %3, %arg23[%arg25] : memref<?xi32>
         }
       }
-      affine.for %arg11 = 0 to 7 {
-        %1 = affine.load %arg3[%arg10, %arg11] : memref<?x7xi32>
-        affine.store %1, %arg7[%arg11] : memref<?xi32>
-      }
-      affine.for %arg11 = 0 to 9 {
-        %1 = affine.load %arg4[%arg10, %arg11] : memref<?x9xi32>
-        %2 = affine.load %arg7[%arg11] : memref<?xi32>
-        %3 = arith.addi %1, %2 : i32
-        affine.store %3, %arg8[%arg11] : memref<?xi32>
-      }
+      taskflow.yield
     }
     %0 = affine.load %arg9[0] : memref<?xi32>
     return %0 : i32
@@ -239,76 +235,6 @@ module attributes {} {
 // PERFECT-NEXT:   }
 // PERFECT-NEXT: }
 
-// TASKFLOW:      module {
-// TASKFLOW-NEXT:   func.func @_Z21pureNestedLoopExamplePA8_A6_iPA8_A5_iS4_PA7_iPA9_iPiS9_S9_S9_S9_(%arg0: memref<?x8x6xi32>, %arg1: memref<?x8x5xi32>, %arg2: memref<?x8x5xi32>, %arg3: memref<?x7xi32>, %arg4: memref<?x9xi32>, %arg5: memref<?xi32>, %arg6: memref<?xi32>, %arg7: memref<?xi32>, %arg8: memref<?xi32>, %arg9: memref<?xi32>) -> i32 attributes {llvm.linkage = #llvm.linkage<external>} {
-// TASKFLOW-NEXT:     %done_writes = taskflow.task @Task_0 will_reads(%arg0 : memref<?x8x6xi32>) will_writes(%arg5 : memref<?xi32>) [original_read_memrefs(%arg0 : memref<?x8x6xi32>), original_write_memrefs(%arg5 : memref<?xi32>)] : (memref<?x8x6xi32>, memref<?xi32>) -> (memref<?xi32>) {
-// TASKFLOW-NEXT:     ^bb0(%arg10: memref<?x8x6xi32>, %arg11: memref<?xi32>):
-// TASKFLOW-NEXT:       affine.for %arg12 = 0 to 4 {
-// TASKFLOW-NEXT:         affine.for %arg13 = 0 to 8 {
-// TASKFLOW-NEXT:           affine.for %arg14 = 0 to 6 {
-// TASKFLOW-NEXT:             %1 = affine.load %arg10[%arg12, %arg13, %arg14] : memref<?x8x6xi32>
-// TASKFLOW-NEXT:             affine.store %1, %arg11[%arg14] : memref<?xi32>
-// TASKFLOW-NEXT:           }
-// TASKFLOW-NEXT:         }
-// TASKFLOW-NEXT:       }
-// TASKFLOW-NEXT:       taskflow.yield done_writes(%arg11 : memref<?xi32>)
-// TASKFLOW-NEXT:     }
-// TASKFLOW-NEXT:     %done_writes_0 = taskflow.task @Task_1 will_reads(%arg1, %arg2 : memref<?x8x5xi32>, memref<?x8x5xi32>) will_writes(%arg6 : memref<?xi32>) [original_read_memrefs(%arg1, %arg2 : memref<?x8x5xi32>, memref<?x8x5xi32>), original_write_memrefs(%arg6 : memref<?xi32>)] : (memref<?x8x5xi32>, memref<?x8x5xi32>, memref<?xi32>) -> (memref<?xi32>) {
-// TASKFLOW-NEXT:     ^bb0(%arg10: memref<?x8x5xi32>, %arg11: memref<?x8x5xi32>, %arg12: memref<?xi32>):
-// TASKFLOW-NEXT:       affine.for %arg13 = 0 to 4 {
-// TASKFLOW-NEXT:         affine.for %arg14 = 0 to 8 {
-// TASKFLOW-NEXT:           affine.for %arg15 = 0 to 5 {
-// TASKFLOW-NEXT:             %1 = affine.load %arg10[%arg13, %arg14, %arg15] : memref<?x8x5xi32>
-// TASKFLOW-NEXT:             %2 = affine.load %arg11[%arg13, %arg14, %arg15] : memref<?x8x5xi32>
-// TASKFLOW-NEXT:             %3 = arith.addi %1, %2 : i32
-// TASKFLOW-NEXT:             affine.store %3, %arg12[%arg15] : memref<?xi32>
-// TASKFLOW-NEXT:           }
-// TASKFLOW-NEXT:         }
-// TASKFLOW-NEXT:       }
-// TASKFLOW-NEXT:       taskflow.yield done_writes(%arg12 : memref<?xi32>)
-// TASKFLOW-NEXT:     }
-// TASKFLOW-NEXT:     %done_writes_1 = taskflow.task @Task_2 will_reads(%done_writes, %done_writes_0, %arg9 : memref<?xi32>, memref<?xi32>, memref<?xi32>) will_writes(%arg9 : memref<?xi32>) [original_read_memrefs(%arg5, %arg6, %arg9 : memref<?xi32>, memref<?xi32>, memref<?xi32>), original_write_memrefs(%arg9 : memref<?xi32>)] : (memref<?xi32>, memref<?xi32>, memref<?xi32>, memref<?xi32>) -> (memref<?xi32>) {
-// TASKFLOW-NEXT:     ^bb0(%arg10: memref<?xi32>, %arg11: memref<?xi32>, %arg12: memref<?xi32>, %arg13: memref<?xi32>):
-// TASKFLOW-NEXT:       affine.for %arg14 = 0 to 4 {
-// TASKFLOW-NEXT:         affine.for %arg15 = 0 to 8 {
-// TASKFLOW-NEXT:           affine.for %arg16 = 0 to 6 {
-// TASKFLOW-NEXT:             %1 = affine.load %arg10[%arg16] : memref<?xi32>
-// TASKFLOW-NEXT:             %2 = affine.load %arg11[%arg16] : memref<?xi32>
-// TASKFLOW-NEXT:             %3 = arith.addi %1, %2 : i32
-// TASKFLOW-NEXT:             %4 = affine.load %arg13[0] : memref<?xi32>
-// TASKFLOW-NEXT:             %5 = arith.addi %4, %3 : i32
-// TASKFLOW-NEXT:             affine.store %5, %arg13[0] : memref<?xi32>
-// TASKFLOW-NEXT:           }
-// TASKFLOW-NEXT:         }
-// TASKFLOW-NEXT:       }
-// TASKFLOW-NEXT:       taskflow.yield done_writes(%arg13 : memref<?xi32>)
-// TASKFLOW-NEXT:     }
-// TASKFLOW-NEXT:     %done_writes_2 = taskflow.task @Task_3 will_reads(%arg3 : memref<?x7xi32>) will_writes(%arg7 : memref<?xi32>) [original_read_memrefs(%arg3 : memref<?x7xi32>), original_write_memrefs(%arg7 : memref<?xi32>)] : (memref<?x7xi32>, memref<?xi32>) -> (memref<?xi32>) {
-// TASKFLOW-NEXT:     ^bb0(%arg10: memref<?x7xi32>, %arg11: memref<?xi32>):
-// TASKFLOW-NEXT:       affine.for %arg12 = 0 to 4 {
-// TASKFLOW-NEXT:         affine.for %arg13 = 0 to 7 {
-// TASKFLOW-NEXT:           %1 = affine.load %arg10[%arg12, %arg13] : memref<?x7xi32>
-// TASKFLOW-NEXT:           affine.store %1, %arg11[%arg13] : memref<?xi32>
-// TASKFLOW-NEXT:         }
-// TASKFLOW-NEXT:       }
-// TASKFLOW-NEXT:       taskflow.yield done_writes(%arg11 : memref<?xi32>)
-// TASKFLOW-NEXT:     }
-// TASKFLOW-NEXT:     %done_writes_3 = taskflow.task @Task_4 will_reads(%arg4, %done_writes_2 : memref<?x9xi32>, memref<?xi32>) will_writes(%arg8 : memref<?xi32>) [original_read_memrefs(%arg4, %arg7 : memref<?x9xi32>, memref<?xi32>), original_write_memrefs(%arg8 : memref<?xi32>)] : (memref<?x9xi32>, memref<?xi32>, memref<?xi32>) -> (memref<?xi32>) {
-// TASKFLOW-NEXT:     ^bb0(%arg10: memref<?x9xi32>, %arg11: memref<?xi32>, %arg12: memref<?xi32>):
-// TASKFLOW-NEXT:       affine.for %arg13 = 0 to 4 {
-// TASKFLOW-NEXT:         affine.for %arg14 = 0 to 9 {
-// TASKFLOW-NEXT:           %1 = affine.load %arg10[%arg13, %arg14] : memref<?x9xi32>
-// TASKFLOW-NEXT:           %2 = affine.load %arg11[%arg14] : memref<?xi32>
-// TASKFLOW-NEXT:           %3 = arith.addi %1, %2 : i32
-// TASKFLOW-NEXT:           affine.store %3, %arg12[%arg14] : memref<?xi32>
-// TASKFLOW-NEXT:         }
-// TASKFLOW-NEXT:       }
-// TASKFLOW-NEXT:       taskflow.yield done_writes(%arg12 : memref<?xi32>)
-// TASKFLOW-NEXT:     }
-// TASKFLOW-NEXT:     %0 = affine.load %done_writes_1[0] : memref<?xi32>
-// TASKFLOW-NEXT:     return %0 : i32
-// TASKFLOW-NEXT:   }
-// TASKFLOW-NEXT: }
 
 // STREAM:      module {
 // STREAM-NEXT:   func.func @_Z21pureNestedLoopExamplePA8_A6_iPA8_A5_iS4_PA7_iPA9_iPiS9_S9_S9_S9_(%arg0: memref<?x8x6xi32>, %arg1: memref<?x8x5xi32>, %arg2: memref<?x8x5xi32>, %arg3: memref<?x7xi32>, %arg4: memref<?x9xi32>, %arg5: memref<?xi32>, %arg6: memref<?xi32>, %arg7: memref<?xi32>, %arg8: memref<?xi32>, %arg9: memref<?xi32>) -> i32 attributes {llvm.linkage = #llvm.linkage<external>} {

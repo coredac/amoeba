@@ -157,11 +157,11 @@ build:
 ./build/tools/mlir-amoeba-opt/mlir-amoeba-opt --help
 ```
 
-For example, an affine program can be converted to Taskflow with:
+For example, a Linalg-on-Tensors program can be converted to Taskflow with:
 
 ```bash
 ./build/tools/mlir-amoeba-opt/mlir-amoeba-opt input.mlir \
-  --convert-affine-to-taskflow \
+  --linalg-to-taskflow-pipeline \
   -o output.mlir
 ```
 

@@ -28,24 +28,6 @@ def ConvertLinalgToTaskflow : Pass<"convert-linalg-to-taskflow", "ModuleOp"> {
                            "mlir::arith::ArithDialect"];
 }
 
-def ConvertAffineToTaskflow : Pass<"convert-affine-to-taskflow", "ModuleOp"> {
-  let summary = "Convert top-level affine.for operations to Taskflow dialect";
-  let description = [{
-    Wraps each top-level affine.for loop nest in a function into an isolated
-    post-bufferized taskflow.task operation. Read physical memref buffers and
-    external scalar values are passed through ins(...), written physical memref
-    buffers are passed through outs(...), and any loop-carried scalar results
-    are returned directly by the task via taskflow.yield.
-  }];
-
-  let constructor = "mlir::createConvertAffineToTaskflowPass()";
-  let dependentDialects = ["mlir::taskflow::TaskflowDialect",
-                           "mlir::affine::AffineDialect",
-                           "mlir::func::FuncDialect",
-                           "mlir::memref::MemRefDialect",
-                           "mlir::arith::ArithDialect"];
-}
-
 def FoldSubView : Pass<"fold-subview", "func::FuncOp"> {
   let summary = "Folds memref.subview into affine load/store operations";
   let description = [{
@@ -71,7 +53,8 @@ def ConvertCopyToAffineLoops
   let constructor = "mlir::createConvertCopyToAffineLoopsPass()";
   let dependentDialects = ["mlir::affine::AffineDialect",
                            "mlir::memref::MemRefDialect",
-                           "mlir::func::FuncDialect"];
+                           "mlir::func::FuncDialect",
+                           "mlir::taskflow::TaskflowDialect"];
 }
 
 #endif // AMOEBA_CONVERSION_PASSES_TD
