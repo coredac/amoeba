@@ -6,6 +6,7 @@ set(AMOEBA_BACKEND_LIBS
 if(AMOEBA_ENABLE_NEURA)
   add_subdirectory(Neura)
   list(APPEND AMOEBA_BACKEND_LIBS MLIRAmoebaNeuraBackend)
+  add_compile_definitions(AMOEBA_ENABLE_NEURA)
 endif()
 
 add_mlir_library(MLIRAmoebaBackends
@@ -14,7 +15,3 @@ add_mlir_library(MLIRAmoebaBackends
   LINK_LIBS PUBLIC
   ${AMOEBA_BACKEND_LIBS}
 )
-
-if(AMOEBA_ENABLE_NEURA)
-  target_compile_definitions(MLIRAmoebaBackends PRIVATE AMOEBA_ENABLE_NEURA)
-endif()
