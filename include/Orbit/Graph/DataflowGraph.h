@@ -112,7 +112,7 @@ public:
 
   // For memory-backed data, returns the original memref allocation or function
   // argument that owns the storage. Multiple tasks reading/writing the same
-  // memory (via done_reads/done_writes results) share the same getBuffer(),
+  // memory (via `ins`/`outs` memref operands) share the same getBuffer(),
   // allowing backends to map them to one physical buffer/SRAM.
   // Returns a null Value for non-memref data (scalars or tensors).
   Value getBuffer() const { return baseMemref; }
