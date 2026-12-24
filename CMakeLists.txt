@@ -72,7 +72,7 @@ endif()
 # Adds a custom target for running lit tests
 add_custom_target(check-amoeba
   COMMAND ${LLVM_EXTERNAL_LIT} -sv ${CMAKE_BINARY_DIR}/test
-  DEPENDS mlir-amoeba-opt check-orbit-architecture
+  DEPENDS mlir-amoeba-opt check-orbit-architecture check-orbit-search
   WORKING_DIRECTORY ${CMAKE_BINARY_DIR}
-  COMMENT "Running Amoeba Dialect and Orbit Architecture Tests"
+  COMMENT "Running Amoeba Dialect and Orbit Architecture/Search Tests"
 )
