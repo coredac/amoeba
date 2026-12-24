@@ -42,6 +42,7 @@ endif()
 add_subdirectory(include)
 add_subdirectory(lib)
 add_subdirectory(tools)
+add_subdirectory(test/Orbit)
 
 # ===--------------------------------------------------------------------===#
 # LIT test setup
@@ -71,7 +72,7 @@ endif()
 # Adds a custom target for running lit tests
 add_custom_target(check-amoeba
   COMMAND ${LLVM_EXTERNAL_LIT} -sv ${CMAKE_BINARY_DIR}/test
-  DEPENDS mlir-amoeba-opt
+  DEPENDS mlir-amoeba-opt check-orbit-architecture
   WORKING_DIRECTORY ${CMAKE_BINARY_DIR}
-  COMMENT "Running Amoeba Dialect Tests with lit"
+  COMMENT "Running Amoeba Dialect and Orbit Architecture Tests"
 )
