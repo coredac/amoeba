@@ -648,6 +648,100 @@ TargetArchitecture::resourceOwner(llvm::StringRef resourceId) const {
   return llvm::StringRef(resource->domain);
 }
 
+std::vector<const ResourceDomain *> TargetArchitecture::findDomainsAtCoordinate(
+    llvm::StringRef parentDomainId,
+    const std::map<std::string, int64_t> &coordinates) const {
+  std::vector<const ResourceDomain *> matches;
+  for (const ResourceDomain &domain : domains) {
+    if (!parentDomainId.empty() && domain.parent != parentDomainId) {
+      continue;
+    }
+    if (domain.coordinates == coordinates) {
+      matches.push_back(&domain);
+    }
+  }
+  return matches;
+}
+
+std::vector<const HardwareResource *>
+TargetArchitecture::findResourcesInDomain(llvm::StringRef ancestorDomainId,
+                                          llvm::StringRef kindFilter) const {
+  std::vector<const HardwareResource *> matches;
+  for (const HardwareResource &resource : resources) {
+    if (!kindFilter.empty() && resource.kind != kindFilter) {
+      continue;
+    }
+    if (!resource.domain.empty() &&
+        domainContains(ancestorDomainId, resource.domain)) {
+      matches.push_back(&resource);
+    }
+  }
+  return matches;
+}
+
+std::vector<const HardwareMemory *>
+TargetArchitecture::findMemoriesInDomain(llvm::StringRef ancestorDomainId) const {
+  std::vector<const HardwareMemory *> matches;
+  for (const HardwareMemory &memory : memories) {
+    if (!memory.getDomain().empty() &&
+        domainContains(ancestorDomainId, memory.getDomain())) {
+      matches.push_back(&memory);
+    }
+  }
+  return matches;
+}
+
+DomainSubtreeSummary TargetArchitecture::summarizeDomainSubtree(
+    llvm::StringRef ancestorDomainId) const {
+  DomainSubtreeSummary summary;
+  summary.domainId = ancestorDomainId.str();
+  for (const HardwareResource &resource : resources) {
+    if (resource.domain.empty() ||
+        !domainContains(ancestorDomainId, resource.domain)) {
+      continue;
+    }
+    if (resource.kind == "compute") {
+      ++summary.computeResourceCount;
+      if (resource.capacity >
+          std::numeric_limits<uint64_t>::max() - summary.totalComputeCapacity) {
+        summary.totalComputeCapacity = std::numeric_limits<uint64_t>::max();
+      } else {
+        summary.totalComputeCapacity += resource.capacity;
+      }
+    } else if (resource.kind == "communication") {
+      ++summary.communicationResourceCount;
+    }
+  }
+  uint64_t totalBytes = 0;
+  bool allBounded = true;
+  bool overflowed = false;
+  for (const HardwareMemory &memory : memories) {
+    if (memory.getDomain().empty() ||
+        !domainContains(ancestorDomainId, memory.getDomain())) {
+      continue;
+    }
+    ++summary.memoryNodeCount;
+    if (!memory.getCapacityBytes()) {
+      allBounded = false;
+      continue;
+    }
+    const uint64_t cap = *memory.getCapacityBytes();
+    if (!summary.minMemoryCapacityBytes ||
+        cap < *summary.minMemoryCapacityBytes) {
+      summary.minMemoryCapacityBytes = cap;
+    }
+    if (cap > std::numeric_limits<uint64_t>::max() - totalBytes) {
+      overflowed = true;
+    } else {
+      totalBytes += cap;
+    }
+  }
+  if (summary.memoryNodeCount > 0 && allBounded && !overflowed) {
+    summary.totalMemoryCapacityBytes = totalBytes;
+  }
+  return summary;
+}
+
 // Runs a 4-stage fail-closed integrity check across the hardware topology graph:
 //   1. Domain parent references exist and form an acyclic forest.
 //   2. Resources have valid kinds/modes, non-negative reconfig latency, and
@@ -782,25 +876,93 @@ bool TargetArchitecture::validate(std::string &error) const {
                                      memory.getName().str() + "'");
         }
       }
-      // A memory must be reachable by at least one compute unit — either via
-      // `accessibleComputeUnits` or via an explicit Compute <-> Memory edge.
-      if (memory.getAccessibleComputeUnits().empty()) {
-        bool hasDirectEdge = false;
-        for (const HardwareChannel &channel : channels) {
-          if (channel.isDirectMemoryAccessEdge() &&
-              ((channel.getSourceNodeKind() == GraphNodeKind::Memory &&
-                channel.getSource() == memory.getName()) ||
-               (channel.getTargetNodeKind() == GraphNodeKind::Memory &&
-                channel.getTarget() == memory.getName()))) {
-            hasDirectEdge = true;
-            break;
-          }
+    }
+    std::set<uint32_t> seenPortCounts;
+    for (uint32_t portCount : memory.getSupportedPortCounts()) {
+      if (portCount == 0 || !seenPortCounts.insert(portCount).second) {
+        return failArch(error, "invalid or duplicate supported_port_counts on '" +
+                                   memory.getName().str() + "'");
+      }
+    }
+    std::set<std::string> seenControllers;
+    uint64_t totalConcurrencyChannels = 0;
+    for (const MemoryController &controller : memory.getControllers()) {
+      if (controller.id.empty() ||
+          !seenControllers.insert(controller.id).second ||
+          controller.bindingTag.empty() || controller.concurrencyChannels == 0 ||
+          (controller.capacityBytes && *controller.capacityBytes == 0) ||
+          !std::isfinite(controller.bandwidthBytesPerMs) ||
+          controller.bandwidthBytesPerMs <= 0.0 ||
+          !std::isfinite(controller.singlePortFloor) ||
+          controller.singlePortFloor <= 0.0 ||
+          controller.singlePortFloor > 1.0 ||
+          !std::isfinite(controller.contentionPenaltyPerExtraPort) ||
+          controller.contentionPenaltyPerExtraPort < 0.0 ||
+          !std::isfinite(controller.minEfficiency) ||
+          controller.minEfficiency <= 0.0 || controller.minEfficiency > 1.0) {
+        return failArch(error, "invalid controller '" + controller.id +
+                                   "' on memory '" + memory.getName().str() +
+                                   "'");
+      }
+      totalConcurrencyChannels += controller.concurrencyChannels;
+      if (totalConcurrencyChannels > std::numeric_limits<uint32_t>::max()) {
+        return failArch(error, "total controller concurrency_channels exceeds "
+                               "uint32_t range on memory '" +
+                                   memory.getName().str() + "'");
+      }
+    }
+  }
+
+  // Every memory must be reachable by at least one compute unit — either
+  // directly (via `accessible_resources` or a Compute <-> Memory edge) or
+  // transitively through a Memory <-> Memory DMA/streaming staging path.
+  if (!resources.empty()) {
+    std::set<std::string> reachableMemories;
+    std::vector<std::string> frontier;
+    for (const HardwareMemory &memory : memories) {
+      if (!memory.getAccessibleComputeUnits().empty()) {
+        if (reachableMemories.insert(memory.getName().str()).second) {
+          frontier.push_back(memory.getName().str());
         }
-        if (!hasDirectEdge) {
-          return failArch(error, "memory '" + memory.getName().str() +
-                                     "' requires accessible_resources or a "
-                                     "direct compute<->memory edge");
+      }
+    }
+    std::map<std::string, std::vector<std::string>> memAdj;
+    for (const HardwareChannel &channel : channels) {
+      if (channel.isDirectMemoryAccessEdge()) {
+        const std::string memId =
+            channel.getSourceNodeKind() == GraphNodeKind::Memory
+                ? channel.getSource().str()
+                : channel.getTarget().str();
+        if (seenMemories.count(memId) &&
+            reachableMemories.insert(memId).second) {
+          frontier.push_back(memId);
         }
+      } else if (channel.getSourceNodeKind() == GraphNodeKind::Memory &&
+                 channel.getTargetNodeKind() == GraphNodeKind::Memory) {
+        const std::string src = channel.getSource().str();
+        const std::string dst = channel.getTarget().str();
+        if (seenMemories.count(src) && seenMemories.count(dst)) {
+          memAdj[src].push_back(dst);
+          memAdj[dst].push_back(src);
+        }
+      }
+    }
+    for (size_t head = 0; head < frontier.size(); ++head) {
+      auto it = memAdj.find(frontier[head]);
+      if (it == memAdj.end()) {
+        continue;
+      }
+      for (const std::string &neighbor : it->second) {
+        if (reachableMemories.insert(neighbor).second) {
+          frontier.push_back(neighbor);
+        }
+      }
+    }
+    for (const HardwareMemory &memory : memories) {
+      if (!reachableMemories.count(memory.getName().str())) {
+        return failArch(error, "memory '" + memory.getName().str() +
+                                   "' requires accessible_resources or a "
+                                   "direct compute<->memory edge");
       }
     }
   }
@@ -872,6 +1034,7 @@ bool TargetArchitecture::validate(std::string &error) const {
          (!std::isfinite(*channel.getClockFreqMHz()) ||
           *channel.getClockFreqMHz() <= 0.0)) ||
         channel.getMaxFanout() == 0 || channel.getRepeatCountMax() == 0 ||
+        channel.getPortsPerChannel() == 0 ||
         !std::isfinite(channel.getInitiationIntervalMs()) ||
         channel.getInitiationIntervalMs() < 0.0) {
       return failArch(error, "invalid parameter on channel '" +

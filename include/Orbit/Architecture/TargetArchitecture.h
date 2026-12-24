@@ -100,6 +100,25 @@ struct HardwareResource {
   std::optional<llvm::json::Value> capabilities;
 };
 
+// Declarative physical off-chip memory controller (e.g., DRAM or HBM channel
+// group) with atomic (id, bindingTag, bankId) backend binding, port
+// reachability, concurrency channels, and contention parameters.
+struct MemoryController {
+  std::string id;
+  std::string bindingTag;
+  std::optional<uint32_t> bankId;
+  std::optional<uint64_t> capacityBytes;
+  uint32_t reachablePorts = 0;
+  uint32_t concurrencyChannels = 1;
+  double bandwidthBytesPerMs = 0.0;
+  double singlePortFloor = 0.5;
+  double contentionPenaltyPerExtraPort = 0.0;
+  double minEfficiency = 0.2;
+  bool auxTrafficAllowed = true;
+  // True when host processor accesses to this controller are cache-coherent.
+  bool hostCacheable = false;
+};
+
 // Concrete MemoryResource representing one hardware memory level (e.g., on-chip
 // SRAM, scratchpad, register file, or off-chip DRAM/system buffer).
 class HardwareMemory final : public MemoryResource {
@@ -136,6 +155,10 @@ private:
   llvm::StringMap<double> computeUnitAccessCycles;
   // Optional owner domain within the hardware resource hierarchy.
   std::string domain;
+  // Optional multi-controller off-chip memory topology.
+  std::vector<uint32_t> supportedPortCounts;
+  bool sharedBandwidth = false;
+  std::vector<MemoryController> controllers;
 
 public:
   HardwareMemory() = default;
@@ -163,6 +186,14 @@ public:
   std::optional<uint32_t> getReadPorts() const { return readPorts; }
   std::optional<uint32_t> getWritePorts() const { return writePorts; }
   std::optional<uint32_t> getPhysicalChannels() const {
+    if (!controllers.empty()) {
+      uint64_t total = 0;
+      for (const MemoryController &controller : controllers) {
+        total += std::max<uint32_t>(1, controller.concurrencyChannels);
+      }
+      return static_cast<uint32_t>(
+          std::min<uint64_t>(total, std::numeric_limits<uint32_t>::max()));
+    }
     return physicalChannels;
   }
   std::optional<double> getContentionPenaltyPerExtraPort() const {
@@ -178,6 +209,14 @@ public:
     return computeUnitAccessCycles;
   }
   llvm::StringRef getDomain() const { return domain; }
+  llvm::ArrayRef<uint32_t> getSupportedPortCounts() const {
+    return supportedPortCounts;
+  }
+  bool getSharedBandwidth() const { return sharedBandwidth; }
+  llvm::ArrayRef<MemoryController> getControllers() const {
+    return controllers;
+  }
+  std::vector<MemoryController> &getMutableControllers() { return controllers; }
 
   HardwareMemory &setName(std::string value) {
     name = std::move(value);
@@ -244,6 +283,22 @@ public:
   }
   HardwareMemory &setDomain(std::string value) {
     domain = std::move(value);
+    return *this;
+  }
+  HardwareMemory &setSupportedPortCounts(std::vector<uint32_t> value) {
+    supportedPortCounts = std::move(value);
+    return *this;
+  }
+  HardwareMemory &setSharedBandwidth(bool value) {
+    sharedBandwidth = value;
+    return *this;
+  }
+  HardwareMemory &addController(MemoryController controller) {
+    controllers.push_back(std::move(controller));
+    return *this;
+  }
+  HardwareMemory &setControllers(std::vector<MemoryController> value) {
+    controllers = std::move(value);
     return *this;
   }
 };
@@ -321,6 +376,7 @@ private:
   uint32_t maxFanout = 1;
   bool supportsInFlightRelayout = false;
   uint32_t repeatCountMax = 1;
+  uint32_t portsPerChannel = 1;
   std::optional<uint32_t> maxDims;
   std::optional<uint64_t> maxStrideBytes;
   // Optional per-endpoint node kinds for heterogeneous graph edges
@@ -380,6 +436,7 @@ public:
   uint32_t getMaxFanout() const { return maxFanout; }
   bool getSupportsInFlightRelayout() const { return supportsInFlightRelayout; }
   uint32_t getRepeatCountMax() const { return repeatCountMax; }
+  uint32_t getPortsPerChannel() const { return portsPerChannel; }
   std::optional<uint32_t> getMaxDims() const { return maxDims; }
   std::optional<uint64_t> getMaxStrideBytes() const { return maxStrideBytes; }
   TransferMode getTransferMode() const { return transferMode; }
@@ -466,6 +523,10 @@ public:
     repeatCountMax = value;
     return *this;
   }
+  HardwareChannel &setPortsPerChannel(uint32_t value) {
+    portsPerChannel = value;
+    return *this;
+  }
   HardwareChannel &setMaxDims(std::optional<uint32_t> value) {
     maxDims = value;
     return *this;
@@ -549,6 +610,21 @@ struct GraphPathResult {
   std::vector<std::string> channelIds;
   // Sum of per-hop estimateTransferMs() latencies along `channelIds`.
   double totalLatencyMs = 0.0;
+};
+
+// Derived coarse-grained summary aggregated over all resources and memories
+// owned by `domainId` or any descendant domain in the physical topology graph.
+struct DomainSubtreeSummary {
+  std::string domainId;
+  uint64_t computeResourceCount = 0;
+  uint64_t totalComputeCapacity = 0;
+  uint64_t communicationResourceCount = 0;
+  uint64_t memoryNodeCount = 0;
+  // Sum of memory capacities across the subtree, or nullopt if empty, if any
+  // memory in the subtree is unbounded, or if summation overflows uint64_t.
+  std::optional<uint64_t> totalMemoryCapacityBytes;
+  // Minimum single-node capacity among bounded memories in the subtree.
+  std::optional<uint64_t> minMemoryCapacityBytes;
 };
 
 // Validated placement of one TaskData object at a byte offset in a memory.
@@ -689,6 +765,23 @@ public:
                       llvm::StringRef descendant) const;
   // Returns the declared owner domain id of `resourceId`, or nullopt if unset.
   std::optional<llvm::StringRef> resourceOwner(llvm::StringRef resourceId) const;
+  // Returns all domains matching `coordinates` (optionally filtered to direct
+  // children of `parentDomainId` when non-empty).
+  std::vector<const ResourceDomain *> findDomainsAtCoordinate(
+      llvm::StringRef parentDomainId,
+      const std::map<std::string, int64_t> &coordinates) const;
+  // Returns all resources owned by `ancestorDomainId` or its descendants
+  // (optionally filtered by `kindFilter`, e.g., "compute" or "communication").
+  std::vector<const HardwareResource *>
+  findResourcesInDomain(llvm::StringRef ancestorDomainId,
+                        llvm::StringRef kindFilter = "") const;
+  // Returns all memories owned by `ancestorDomainId` or its descendants.
+  std::vector<const HardwareMemory *>
+  findMemoriesInDomain(llvm::StringRef ancestorDomainId) const;
+  // Auto-aggregates a coarse-grained summary over the physical nodes owned by
+  // `ancestorDomainId` or any descendant domain.
+  DomainSubtreeSummary
+  summarizeDomainSubtree(llvm::StringRef ancestorDomainId) const;
 
   // Fail-closed validation of domains (acyclic), resources (valid kinds, modes,
   // acyclic shared_resources), memories, and channels.
@@ -754,6 +847,15 @@ public:
   // Applies to any banked on-chip SRAM (shared scratchpad or local L1).
   static double computeBankConflictEfficiency(uint32_t numBanks,
                                               uint32_t concurrentAccesses);
+
+  // Parses and validates a declarative TargetArchitecture JSON object or file.
+  // Relative external `layout_profile` paths resolve from `baseDir`
+  // (automatically set to the file's directory by parseJsonFile).
+  static bool parseJson(const llvm::json::Value &json,
+                        TargetArchitecture &result, std::string &error,
+                        llvm::StringRef baseDir = "");
+  static bool parseJsonFile(llvm::StringRef path, TargetArchitecture &result,
+                            std::string &error);
 
   // Assigns `data` to `memoryName` at `offsetBytes` after checking static size,
   // alignment, overflow, and memory capacity.
