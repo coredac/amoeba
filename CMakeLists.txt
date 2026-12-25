@@ -28,16 +28,21 @@ include(HandleLLVMOptions)
 include_directories(${PROJECT_SOURCE_DIR}/include)
 include_directories(${PROJECT_BINARY_DIR}/include)
 
-# Neura backend headers provided by the submodule.
-include_directories(
-  ${PROJECT_SOURCE_DIR}/thirdparty/neura/include
-  ${PROJECT_BINARY_DIR}/thirdparty/neura/include
-)
+option(AMOEBA_ENABLE_NEURA "Enable Neura backend and submodule" ON)
 
-add_subdirectory(thirdparty)
+# Neura backend headers provided by the submodule.
+if(AMOEBA_ENABLE_NEURA)
+  include_directories(
+    ${PROJECT_SOURCE_DIR}/thirdparty/neura/include
+    ${PROJECT_BINARY_DIR}/thirdparty/neura/include
+  )
+  add_subdirectory(thirdparty)
+endif()
+
 add_subdirectory(include)
 add_subdirectory(lib)
 add_subdirectory(tools)
+add_subdirectory(test/Orbit)
 
 # ===--------------------------------------------------------------------===#
 # LIT test setup
@@ -67,7 +72,7 @@ endif()
 # Adds a custom target for running lit tests
 add_custom_target(check-amoeba
   COMMAND ${LLVM_EXTERNAL_LIT} -sv ${CMAKE_BINARY_DIR}/test
-  DEPENDS mlir-amoeba-opt
+  DEPENDS mlir-amoeba-opt check-orbit-architecture check-orbit-search
   WORKING_DIRECTORY ${CMAKE_BINARY_DIR}
-  COMMENT "Running Amoeba Dialect Tests with lit"
+  COMMENT "Running Amoeba Dialect and Orbit Architecture/Search Tests"
 )
